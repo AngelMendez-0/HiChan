@@ -1,0 +1,3848 @@
+Hi_Chan - every source, tester and README file
+Each file starts at a ===== FILE: line. Copy everything between that line and the next ===== FILE: line.
+Files marked CHANGED were edited; files marked UNCHANGED are the same as the original.
+
+===== FILE: README.md (CHANGED) =====
+### Hi_Chan
+## Team 5 (Angel M, Mahara D, Gabe W). CSCD 350, Fall 2026.
+Labels each truck GPS reading on I-90 in Washington or Idaho with a Channel ID,
+e.g. `#I90WAEB_290` (highway, state, direction, 10-mile segment).
+Requirements
+Java 25 (JDK 21+ works). Standard library only; no database or network.
+Build
+```
+javac -d out src/*.java Testers/*.java
+```
+Use
+Build the lookup file (run once):
+```
+   java -cp out Hi_Chan.Preprocessor res/I90_WA_ID.json segments.csv
+   ```
+Label a GPS log (any file names work; quote names with spaces):
+```
+   java -cp out Hi_Chan.HiChan segments.csv "res/20260922-160725 - I90EB.csv" I90EB_out.csv
+   ```
+Get the Channel ID of one location (point mode, direction is always `??`):
+```
+   java -cp out Hi_Chan.HiChan -p 47.65384674 -117.3701775 segments.csv
+   ```
+The output is the GPS log with `channel_id` added as the last field.
+`??` means direction is not known yet. A bad line ends with `SKIPPED-Error:<reason>`.
+Errors print `ERROR:<file>:<reason>` and exit with status 1.
+Test
+Run from the project folder:
+```
+java -cp out Testers.AllTesters
+```
+Files
+Path	Contents
+`src`	Preprocessor, HiChan, GeoHash, HighwaySegment, GpsRecord, HiChanConfig
+`Testers`	One tester per class, plus AllTesters
+`res`	NHPN I-90 JSON (data: NHPN, U.S. DOT) and the EB/WB GPS logs
+
+===== FILE: Team5_HiChan_Project/src/HiChan.java (CHANGED) =====
+package Hi_Chan;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Hi_Chan.HiChan.java ("Highway Channel")
+ *
+ * Reads a GPS log, finds the nearest I-90 point for each reading using the
+ * Hi_Chan.Preprocessor's CSV, works out direction of travel, and writes the GPS
+ * log back out with a Channel ID appended as the last field.
+ *
+ * Channel ID format (FR-13):  # + I90 + STATE + DIR + "_" + CHANNEL
+ *     #I90WAEB_290  -> eastbound I-90 in Washington, milepost 280-290
+ *     #I90IDWB_10   -> westbound I-90 in Idaho, milepost 0-10
+ *     #I90WA??_290  -> direction not known yet (FR-10)
+ *
+ * Rules from the vision statement:
+ *   - Mileposts INCREASE going east and DECREASE going west (within a state).
+ *   - Crossing the WA/ID line resets mileposts (Idaho starts at 0).
+ *     WA -> ID means eastbound; ID -> WA means westbound.
+ *   - Direction needs 3 GPS points: entry i is compared with entry i-2 (AD-6).
+ *     Earlier entries get ?? and are back-filled once direction is known (FR-12).
+ *   - If the GPS point repeats (truck stopped), reuse the prior Channel ID (FR-11).
+ *   - A bad line stays in place ending with SKIPPED-Error:<reason> (FR-14).
+ *
+ * Usage: java Hi_Chan.HiChan segments.csv "20260922-160725 - I90EB.csv" I90EB_out.csv
+ *        java Hi_Chan.HiChan -p 47.65384674 -117.3701775 segments.csv   (point mode, FR-15)
+ */
+public class HiChan {
+
+    // Keep the GPS header and line ending so the output uses the same format
+    private static String gpsHeader;
+    private static String lineEnding = "\n";
+
+    private static final String GPS_HEADER = "date time,latitude,longitude,altitude(m),speed(m/s),sat_used";
+    private static final String USAGE = "Usage: java Hi_Chan.HiChan <lookup.csv> <gps.csv> <out.csv>"
+            + " | java Hi_Chan.HiChan -p <latitude> <longitude> <lookup.csv>";
+
+    // Runs the program: loads the lookup file, reads the GPS log, labels every entry,
+    // fills in ?? once direction is known and writes the output file
+    // Any problem prints one line, ERROR:<file>:<reason>, and exits with status 1
+    public static void main(String[] args) {
+        // -p as the first argument selects point mode (FR-15)
+        if (args.length > 0 && HiChanConfig.POINT_MODE_FLAG.equals(args[0])) {
+            runPointMode(args);
+            return;
+        } // end of if
+
+        // Three file names are required: lookup, GPS input, and output
+        if (args.length != 3){
+            System.err.println(USAGE);
+            System.exit(1);
+
+            return;
+        } // end of if
+
+        // Remember which file is being used so errors name the right one
+        String file = args[2];
+        try {
+            // Refuse either input, including another path or link to the same file
+            Path output = Paths.get(args[2]).toAbsolutePath().normalize();
+            for (int i = 0; i < 2; i++) {
+                file = args[i];
+                Path input = Paths.get(args[i]).toAbsolutePath().normalize();
+                file = args[2];
+                if (output.equals(input)
+                        || (Files.exists(output) && Files.exists(input) && Files.isSameFile(output, input)))
+                    throw new IOException("output file is an input file");
+            } // end of for
+
+            // Read both inputs, match the readings, fill in unknown directions and write the output
+            file = args[0];
+            Map<String, List<HighwaySegment>> index = loadIndex(args[0]);
+            file = args[1];
+            int[] counts = labelLog(args[1], args[2], index);
+
+            System.out.println("Labeled " + counts[0] + " of " + counts[1] + " entries");
+        } catch (IOException e) {
+            System.err.println("ERROR:" + file + ":" + e.getMessage());
+            System.exit(1);
+        } catch (UncheckedIOException e) {
+            // Write problems always belong to the output file
+            System.err.println("ERROR:" + args[2] + ":" + e.getCause().getMessage());
+            System.exit(1);
+        } catch (InvalidPathException e) {
+            System.err.println("ERROR:" + file + ":invalid file name");
+            System.exit(1);
+            
+        } // end of try catch
+    } // end of main
+
+    // Runs point mode (FR-15): prints the Channel ID for one latitude and longitude
+    // using the lookup file, which is never changed
+    // Any problem prints one line, ERROR:<arg>:<reason>, and exits with status 1
+    public static void runPointMode(String[] args) {
+        // -p, latitude, longitude and the lookup file are required
+        if (args.length != 4) {
+            System.err.println(USAGE);
+            System.exit(1);
+
+            return;
+        } // end of if
+
+        // Remember which argument is being used so errors name the right one
+        String arg = args[1];
+        try {
+            double lat = parseCoordinate(args[1], "latitude", 90);
+            arg = args[2];
+            double lon = parseCoordinate(args[2], "longitude", 180);
+
+            arg = args[3];
+            String id = labelPoint(lat, lon, loadIndex(args[3]));
+            if (id == null) {
+                arg = args[1] + "," + args[2];
+                throw new IOException("no I-90 point near location");
+            } // end of if
+
+            System.out.println(id);
+        } catch (InvalidPathException e) {
+            System.err.println("ERROR:" + arg + ":invalid file name");
+            System.exit(1);
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("ERROR:" + arg + ":" + e.getMessage());
+            System.exit(1);
+
+        } // end of try catch
+    } // end of runPointMode
+
+    // Reads a latitude or longitude typed on the command line, which must be between
+    // -limit and limit. Throws IllegalArgumentException with "<name> not a number" or
+    // "<name> out of range"
+    public static double parseCoordinate(String text, String name, double limit) {
+        double value;
+        try {
+            value = Double.parseDouble(text.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(name + " not a number");
+        } // end of try catch
+
+        // NaN and Infinity parse but are not real coordinates
+        if (Double.isNaN(value) || Double.isInfinite(value))
+            throw new IllegalArgumentException(name + " not a number");
+        if (value < -limit || value > limit)
+            throw new IllegalArgumentException(name + " out of range");
+
+        return value;
+    } // end of parseCoordinate
+
+    // Returns the Channel ID for one location, always with ?? because one point cannot
+    // give direction (FR-10), or null when no I-90 point is near it. Searches like FR-06,
+    // and an exact tie between different channels goes to the next-nearest point's channel
+    public static String labelPoint(double lat, double lon, Map<String, List<HighwaySegment>> index) {
+        // The lookup file's geohash length is the precision; a longer config hash is cut to it
+        int precision = index.keySet().iterator().next().length();
+        String hash = GeoHash.encode(lat, lon, HiChanConfig.GEOHASH_PRECISION);
+        if (hash.length() > precision)
+            hash = hash.substring(0, precision);
+
+        // Only search neighboring cells when the location's own cell is empty
+        List<HighwaySegment> candidates = pointsInCells(index, hash);
+        if (candidates.isEmpty()) {
+            for (String neighbor : GeoHash.neighbors(hash))
+                candidates.addAll(pointsInCells(index, neighbor));
+        } // end of if
+        if (candidates.isEmpty())
+            return null;
+
+        // Nearest first; the points tied for nearest come before the next-nearest point
+        candidates.sort(Comparator.comparingDouble(p -> GeoHash.haversineMiles(lat, lon, p.getLat(), p.getLon())));
+        HighwaySegment best = candidates.get(0);
+        double nearest = GeoHash.haversineMiles(lat, lon, best.getLat(), best.getLon());
+        int tied = 1;
+        while (tied < candidates.size()
+                && GeoHash.haversineMiles(lat, lon, candidates.get(tied).getLat(), candidates.get(tied).getLon()) == nearest)
+            tied++;
+
+        // Take the tied point whose state and channel match the next-nearest point
+        if (tied < candidates.size()) {
+            String nextId = buildChannelId(candidates.get(tied), "??");
+            for (int i = 0; i < tied; i++) {
+                if (buildChannelId(candidates.get(i), "??").equals(nextId)) {
+                    best = candidates.get(i);
+                    break;
+                } // end of if
+            } // end of for
+        } // end of if
+
+        return buildChannelId(best, "??");
+    } // end of labelPoint
+
+    // Returns every lookup point in the cells whose geohash starts with the given hash,
+    // so a hash shorter than the lookup's geohashes collects all the cells inside it
+    private static List<HighwaySegment> pointsInCells(Map<String, List<HighwaySegment>> index, String hash) {
+        List<HighwaySegment> points = new ArrayList<>();
+        for (Map.Entry<String, List<HighwaySegment>> cell : index.entrySet())
+            if (cell.getKey().startsWith(hash))
+                points.addAll(cell.getValue());
+
+        return points;
+    } // end of pointsInCells
+
+    // Reads the Preprocessor's lookup CSV into a map of geohash to every highway point
+    // in that cell, so lookups are fast. Throws IOException if the file is missing,
+    // unreadable, empty, has the wrong header or is not sorted by geohash
+    public static Map<String, List<HighwaySegment>> loadIndex(String path) throws IOException {
+        Map<String, List<HighwaySegment>> index = new HashMap<>();
+        // Check the file before trying to read its rows
+        Path file = Paths.get(path);
+        if (!Files.exists(file))
+            throw new IOException("file not found");
+        if (!Files.isRegularFile(file) || !Files.isReadable(file))
+            throw new IOException("file not readable");
+
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String header = reader.readLine();
+            if (header == null)
+                throw new IOException("file empty");
+            if (!header.trim().equals("GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL"))
+                throw new IOException("wrong header line");
+
+            String previousHash = null;
+            String line;
+            // Line 1 is the header
+            int lineNumber = 1;
+            
+            while ((line = reader.readLine()) != null) {
+                lineNumber++;
+                line = line.trim();
+                if (line.isEmpty()) continue;
+
+                // A bad lookup row stops the run and reports its line number
+                HighwaySegment segment;
+                try {
+                    segment = HighwaySegment.fromCsvLine(line);
+                } catch (IllegalArgumentException e){
+                    throw new IOException("bad row at line " + lineNumber);
+                } // end of try catch
+
+                // Geohashes must stay in ascending order; repeated hashes are allowed
+                String hash = segment.getGeohash();
+                if (previousHash != null && hash.compareTo(previousHash) < 0)
+                    throw new IOException("lookup file not sorted");
+                // Start a new list the first time a geohash is seen, then add this point to it
+                index.computeIfAbsent(hash, k -> new ArrayList<>()).add(segment);
+                previousHash = hash;
+            } // end of while
+        } // end of try
+        if (index.isEmpty()) throw new IOException("file empty");
+        
+        return index;
+    } // end of loadIndex
+
+    // Reads a GPS Logger CSV into a list of GpsRecords and remembers its header and line
+    // ending for the output (NFR-D1). A bad line is kept in its place with its error
+    // text and reported on the console with its line number
+    public static List<GpsRecord> readGpsLog(String path) throws IOException {
+        List<GpsRecord> records = new ArrayList<>();
+        Path file = Paths.get(path);
+        
+        if (!Files.exists(file))
+            throw new IOException("file not found");
+        if (!Files.isRegularFile(file) || !Files.isReadable(file))
+            throw new IOException("file not readable");
+
+        // Read the original text so Windows and Unix line endings can be preserved
+        String text = Files.readString(file, StandardCharsets.UTF_8);
+        
+        if (text.trim().isEmpty())
+            throw new IOException("file empty");
+        // Split on Windows (\r\n) or Unix (\n) line breaks; -1 keeps empty lines at the end
+        String[] lines = text.split("\\r?\\n", -1);
+        if (!lines[0].trim().equals(GPS_HEADER))
+            throw new IOException("wrong header line");
+        gpsHeader = lines[0];
+        // Use the same line ending as the input file for the output
+        lineEnding = text.contains("\r\n") ? "\r\n" : "\n";
+
+        for (int i = 1; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.trim().isEmpty())
+                continue;
+
+            // I + 1 because file lines are counted from 1
+            records.add(parseGpsLine(line, i + 1));
+        } // end of for
+        if (records.isEmpty()) throw new IOException("file empty");
+
+        return records;
+    } // end of readGpsLog
+
+    // Parses one GPS line. A bad line becomes a record that keeps its text and error so it
+    // stays in its place, and is reported on the console with its line number (FR-14)
+    private static GpsRecord parseGpsLine(String line, int lineNumber) {
+        // Keep bad lines in their original positions with the parser's reason
+        try {
+            return GpsRecord.fromCsvLine(line);
+        } catch (IllegalArgumentException e) {
+            // Placeholder record that only keeps the original text so the line stays in its place
+            GpsRecord bad = new GpsRecord(line, null, 0, 0, 0, 0, 0);
+            bad.setErrorText(e.getMessage());
+            System.out.println("Skipped line " + lineNumber + ": " + e.getMessage());
+
+            return bad;
+        } // end of try catch
+    } // end of parseGpsLine
+
+    // Labels a GPS log and writes the output while it reads (NFR-C2). Lines are held back
+    // only until direction is known so their ?? can be back-filled (FR-12); the rest are
+    // written right away. Returns {labeled entries, total entries}
+    // A read problem throws IOException and a write problem throws UncheckedIOException
+    public static int[] labelLog(String gpsPath, String outPath, Map<String, List<HighwaySegment>> index) throws IOException {
+        Path file = Paths.get(gpsPath);
+
+        if (!Files.exists(file))
+            throw new IOException("file not found");
+        if (!Files.isRegularFile(file) || !Files.isReadable(file))
+            throw new IOException("file not readable");
+
+        List<GpsRecord> window = new ArrayList<>();
+        List<GpsRecord> pending = new ArrayList<>();
+        PrintWriter writer = null;
+        int labeled = 0;
+        int total = 0;
+
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String header = nextLine(reader);
+            // A file of only blank lines is empty; any other text must start with the header
+            if (header == null || header.trim().isEmpty()) {
+                String rest;
+                while ((rest = nextLine(reader)) != null)
+                    if (!rest.trim().isEmpty())
+                        throw new IOException("wrong header line");
+                throw new IOException("file empty");
+            } // end of if
+
+            // Use the same line ending as the input file for the output
+            lineEnding = header.endsWith("\r") ? "\r\n" : "\n";
+            gpsHeader = header.endsWith("\r") ? header.substring(0, header.length() - 1) : header;
+            if (!gpsHeader.trim().equals(GPS_HEADER))
+                throw new IOException("wrong header line");
+
+            String line;
+            // Line 1 is the header
+            int lineNumber = 1;
+            while ((line = nextLine(reader)) != null) {
+                lineNumber++;
+                if (line.endsWith("\r"))
+                    line = line.substring(0, line.length() - 1);
+                if (line.trim().isEmpty())
+                    continue;
+
+                GpsRecord record = parseGpsLine(line, lineNumber);
+                labelRecord(record, window, index);
+                total++;
+                // Count labeled records without counting skipped lines
+                if (record.getErrorText() == null && record.getChannelId() != null)
+                    labeled++;
+
+                // Direction is already known, so this line can be written now
+                if (writer != null) {
+                    writer.print(record.toOutputLine() + lineEnding);
+                    continue;
+                } // end of if
+
+                // The first known direction back-fills every held line, then they are written
+                pending.add(record);
+                String id = record.getChannelId();
+                if (record.getErrorText() == null && id != null && (id.contains("EB_") || id.contains("WB_"))) {
+                    backfillChannelIds(pending);
+                    writer = openOutput(outPath);
+                    for (GpsRecord held : pending)
+                        writer.print(held.toOutputLine() + lineEnding);
+                    pending.clear();
+                } // end of if
+            } // end of while
+            if (total == 0)
+                throw new IOException("file empty");
+
+            // Direction was never known, so the held lines keep ?? (FR-10)
+            if (writer == null) {
+                writer = openOutput(outPath);
+                for (GpsRecord held : pending)
+                    writer.print(held.toOutputLine() + lineEnding);
+            } // end of if
+
+            // PrintWriter stores write failures, so check before reporting success
+            if (writer.checkError())
+                throw new UncheckedIOException(new IOException("cannot write file"));
+        } finally {
+            if (writer != null)
+                writer.close();
+        } // end of try
+
+        return new int[]{labeled, total};
+    } // end of labelLog
+
+    // Reads one line up to \n and returns it without the \n, or null at the end of the file
+    // A \r before the \n is kept so the caller can tell CRLF from LF (NFR-D1)
+    private static String nextLine(BufferedReader reader) throws IOException {
+        int c = reader.read();
+        if (c == -1)
+            return null;
+
+        StringBuilder line = new StringBuilder();
+        while (c != -1 && c != '\n') {
+            line.append((char) c);
+            c = reader.read();
+        } // end of while
+
+        return line.toString();
+    } // end of nextLine
+
+    // Opens the output file and writes the GPS header with the new channel_id column
+    // Throws UncheckedIOException if the file cannot be created
+    private static PrintWriter openOutput(String path) {
+        try {
+            // Print the saved line ending explicitly instead of using the system default
+            PrintWriter writer = new PrintWriter(Files.newBufferedWriter(Paths.get(path), StandardCharsets.UTF_8));
+            writer.print(gpsHeader + ",channel_id" + lineEnding);
+
+            return writer;
+        } catch (IOException | InvalidPathException e) {
+            throw new UncheckedIOException(new IOException("cannot write file"));
+        } // end of try catch
+    } // end of openOutput
+
+    // Matches every good record to its nearest highway point and builds its Channel ID
+    // A stopped truck reuses the previous Channel ID once direction is known
+    public static void processRecords(List<GpsRecord> records, Map<String, List<HighwaySegment>> index) {
+        // Good records since the last segment change, so direction never scans the whole log (NFR-C2)
+        List<GpsRecord> window = new ArrayList<>();
+        for (GpsRecord record : records)
+            labelRecord(record, window, index);
+
+    } // end of processRecords
+
+    // Matches one record to its nearest highway point and builds its Channel ID
+    // window holds the good records since the last segment change; this record is added
+    // to it and older ones are dropped, keeping at least two before it for direction
+    public static void labelRecord(GpsRecord record, List<GpsRecord> window, Map<String, List<HighwaySegment>> index) {
+        if (record.getErrorText() != null)
+            return;
+        GpsRecord previous = window.isEmpty() ? null : window.get(window.size() - 1);
+
+        // Match this reading, using the previous state to break an exact tie
+        record.setGeohash(GeoHash.encode(record.getLatitude(), record.getLongitude()));
+        // The first reading has no previous point to compare with
+        HighwaySegment segment = findBestSegment(record, index, previous == null ? null : previous.getSegment());
+
+        if (segment == null) {
+            record.setErrorText("no I-90 point near reading");
+            return;
+        } // end of if
+        record.setSegment(segment);
+        window.add(record);
+
+        // A stopped truck keeps its last known Channel ID and highway point
+        if (record.isSameLocation(previous) && previous.getChannelId() != null && !previous.getChannelId().contains("??")) {
+            record.setSegment(previous.getSegment());
+            record.setChannelId(previous.getChannelId());
+        } else {
+            record.setChannelId(buildChannelId(segment, determineDirection(window, window.size() - 1)));
+        } // end of if
+
+        // Drop readings from before the last segment change, but keep the one two back for the compare
+        while (window.size() > 3 && !isSameSegment(window.get(0).getSegment(), record.getSegment()))
+            window.remove(0);
+
+    } // end of labelRecord
+
+    // True when two highway points come from the same NHPN segment (same state and mileposts)
+    private static boolean isSameSegment(HighwaySegment a, HighwaySegment b) {
+        return a.getStfips().equals(b.getStfips()) && a.getBegMp() == b.getBegMp() && a.getEndMp() == b.getEndMp();
+    } // end of isSameSegment
+
+    // Returns the highway point nearest the GPS reading (FR-06). Searches the reading's own
+    // geohash cell first and the 8 neighboring cells only if it is empty. An exact tie
+    // goes to the point in the same state as the previous reading
+    public static HighwaySegment findBestSegment(GpsRecord record,
+                                                 Map<String, List<HighwaySegment>> index,
+                                                 HighwaySegment previous) {
+
+        String hash = record.getGeohash();
+        if (hash == null) {
+            hash = GeoHash.encode(record.getLatitude(), record.getLongitude());
+            record.setGeohash(hash);
+        } // end of if
+
+        // Only search neighboring cells when the reading's own cell is empty
+        List<HighwaySegment> candidates = index.get(hash);
+        if (candidates == null || candidates.isEmpty()) {
+            candidates = new ArrayList<>();
+            for (String neighbor : GeoHash.neighbors(hash)) {
+                List<HighwaySegment> nearby = index.get(neighbor);
+                if (nearby != null)
+                    candidates.addAll(nearby);
+            } // end of for
+        } // end of if
+
+        // Keep the closest point; an exact tie favors the previous point's state
+        HighwaySegment best = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
+        for (HighwaySegment candidate : candidates) {
+            double distance = GeoHash.haversineMiles(record.getLatitude(), record.getLongitude(), candidate.getLat(), candidate.getLon());
+            
+            // Take this point if it is closer, or if it ties and is in the previous reading's state
+            if (best == null || distance < bestDistance
+                    || (distance == bestDistance && previous != null
+                        && candidate.getStfips().equals(previous.getStfips())
+                        && !best.getStfips().equals(previous.getStfips()))) {
+                best = candidate;
+                bestDistance = distance;
+            } // end of if
+        } // end of for
+        
+        return best;
+    } // end of findBestSegment
+
+    // Returns "EB", "WB" or "??" for record i by comparing it with the good record two
+    // back A WA to ID crossing is EB and ID to WA is WB otherwise
+    // increasing mileposts are EB and decreasing are WB
+    public static String determineDirection(List<GpsRecord> records, int i) {
+        GpsRecord current = records.get(i);
+        if (current.getErrorText() != null || current.getSegment() == null)
+            return "??";
+
+        // Count back through good readings, ignoring malformed or unmatched lines
+        GpsRecord previous = null;
+        GpsRecord twoBack = null;
+        
+        // Walk backward until the two good readings before this one are found
+        for (int j = i - 1; j >= 0; j--) {
+            GpsRecord record = records.get(j);
+            if (record.getErrorText() != null || record.getSegment() == null)
+                continue;
+            if (previous == null) {
+                previous = record;
+            } else {
+                twoBack = record;
+                break;
+            } // end of if
+        } // end of for
+        if (twoBack == null)
+            return "??";
+
+        // A = point two good readings back, c = this reading's point
+        HighwaySegment a = twoBack.getSegment();
+        HighwaySegment c = current.getSegment();
+
+        // State changes come first because mileposts reset at the WA/ID border
+        if (HiChanConfig.STATE_WA.equals(a.getStfips()) && HiChanConfig.STATE_ID.equals(c.getStfips()))
+            return "EB";
+        if (HiChanConfig.STATE_ID.equals(a.getStfips()) && HiChanConfig.STATE_WA.equals(c.getStfips()))
+            return "WB";
+
+        // Compare this point with the point two good readings back
+        // If BEGMP is the same, ENDMP decides
+        if (c.getBegMp() > a.getBegMp()
+                || (c.getBegMp() == a.getBegMp() && c.getEndMp() > a.getEndMp()))
+            return "EB";
+        if (c.getBegMp() < a.getBegMp()
+                || (c.getBegMp() == a.getBegMp() && c.getEndMp() < a.getEndMp()))
+            return "WB";
+
+        // The same segment keeps the previous direction, if one is known
+        // Read the direction from the previous Channel ID, e.g. "EB_" in #I90WAEB_290
+        String id = previous.getChannelId();
+        if (id != null && id.contains("EB_"))
+            return "EB";
+        if (id != null && id.contains("WB_"))
+            return "WB";
+        return "??";
+    } // end of determineDirection
+
+    // Turns a milepost into its 10-mile channel number (FR-08):
+    // 0 to 10 -> 10, 10.1 to 20 -> 20, 20.1 to 30 -> 30 and so on
+    public static int computeChannelNumber(double milepost) {
+        // Round up, e.g. 6.8 / 10 = 0.68 -> 1 -> channel 10; an exact 10.0 stays in channel 10
+        int channel = (int) Math.ceil(milepost / HiChanConfig.CHANNEL_MILES) * HiChanConfig.CHANNEL_MILES;
+        // Milepost 0 rounds to 0, so it belongs to channel 10
+        return channel == 0 ? HiChanConfig.CHANNEL_MILES : channel;
+    } // end of computeChannelNumber
+
+    // Builds the Channel ID for a highway point and direction, e.g. "#I90WAEB_290" (FR-13)
+    public static String buildChannelId(HighwaySegment point, String direction) {
+        if (point == null)
+            return null;
+        if (direction == null)
+            direction = "??";
+
+        // Use the channel already assigned to this highway point by the Preprocessor
+        return HiChanConfig.CHANNEL_PREFIX + point.getRoute() + point.getStateAbbrev() + direction + "_" + point.getChannel();
+    } // end of buildChannelId
+
+    // Replaces ?? with the direction once it is known (FR-12). A log where direction is
+    // never known keeps ?? (FR-10)
+    public static void backfillChannelIds(List<GpsRecord> records) {
+        // Find the first known direction so the earlier readings can use it
+        String direction = null;
+         
+        for (GpsRecord record : records){
+            String id = record.getChannelId();
+             
+            if (record.getErrorText() != null || id == null)
+                continue;
+             
+            if (id.contains("EB_"))
+                direction = "EB";
+                 
+            else if (id.contains("WB_"))
+                direction = "WB";
+             
+            if (direction != null)
+                break;
+             
+        } // end of for
+        if (direction == null)
+            return;
+
+        // Each reading keeps its own state and channel; only the direction is filled in
+        for (GpsRecord record : records) {
+            String id = record.getChannelId();
+          
+            if (record.getErrorText() != null || id == null)
+                continue;
+            // Still unknown, so rebuild it with the direction found
+            if (id.contains("??_"))
+                record.setChannelId(buildChannelId(record.getSegment(), direction));
+                 
+            else if (id.contains("EB_"))
+                direction = "EB";
+                 
+            else if (id.contains("WB_"))
+                direction = "WB";
+        } // end of for
+         
+    } // end of backfillChannelIds
+
+    // Writes the output file: the GPS log's lines in the same order with the Channel ID
+    // added as the last field using the input's line ending
+    public static void writeOutput(List<GpsRecord> records, String path) throws IOException {
+        
+        // Print the saved line ending explicitly instead of using the system default
+        try (PrintWriter writer = new PrintWriter(Files.newBufferedWriter(Paths.get(path), StandardCharsets.UTF_8))) {
+            // Header line gets the new channel_id column
+            writer.print(gpsHeader + ",channel_id" + lineEnding);
+            
+            for (GpsRecord record : records)
+                writer.print(record.toOutputLine() + lineEnding);
+
+            // PrintWriter stores write failures, so check before reporting success
+            if (writer.checkError())
+                throw new IOException("cannot write file");
+        } catch (IOException | InvalidPathException e) {
+            // Report any write problem with the same short message
+            throw new IOException("cannot write file");
+        } // end of try catch
+    } // end of writeOutput
+     
+} // end of Hichan
+
+===== FILE: Team5_HiChan_Project/src/HiChanConfig.java (CHANGED) =====
+package Hi_Chan;
+
+/*
+ * Every tunable value for both programs lives here (NFR-M2).
+ * Change a value here and the Preprocessor and HiChan both follow it.
+ */
+public final class HiChanConfig {
+
+    public static final String HIGHWAY = "I90"; // highway kept by the Segment Filter
+    public static final String STATE_WA = "53"; // Washington FIPS code
+    public static final String STATE_ID = "16"; // Idaho FIPS code
+    public static final int GEOHASH_PRECISION = 5; // geohash length (AD-2)
+    public static final int CHANNEL_MILES = 10; // miles per channel (FR-07, FR-08)
+    public static final String CHANNEL_PREFIX = "#"; // start of every Channel ID (FR-13)
+    public static final double SAME_LOCATION_TOLERANCE = 0.00001; // degrees, about 1 m (FR-11)
+    public static final String POINT_MODE_FLAG = "-p"; // first argument that selects point mode (FR-15)
+
+    // Constants only, so nobody should make one of these
+    private HiChanConfig() {
+    } // end of HiChanConfig
+} // end of HiChanConfig
+
+===== FILE: Team5_HiChan_Project/src/Preprocessor.java (CHANGED) =====
+package Hi_Chan;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.NoSuchFileException;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.io.FileWriter;
+import java.io.PrintWriter;
+
+/*
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⡴⠚⢉⡃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣉⠛⠻⢶⢦⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⠖⢫⢗⣴⡿⣻⠟⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠑⢰⣜⣎⣎⠷⢄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⠞⢁⣴⢣⣫⠌⣽⢃⣀⡤⠤⠀⠀⠀⠀⠀⠀⠀⠤⠤⠤⢤⣀⣠⡟⣟⣘⠘⡆⠑⣄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠂⠀⡴⠃⣰⡿⣴⡧⠷⠚⠉⠁⣀⣠⠤⢤⣒⣒⣂⣀⣠⣠⣄⣠⣤⣶⣿⡟⠙⠻⢼⣾⡞⡆⠈⣷⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⡜⢁⣾⠟⠋⠙⣿⣶⣶⣶⣷⣶⣶⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣶⣦⣤⣌⣙⠿⣕⡀⠿⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣎⠴⠋⠀⣠⠔⣢⣼⣿⣿⣿⣿⣿⡿⠉⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠟⠛⢫⡙⠈⠳⣄⢻⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⡄⠀⠀⣠⠞⠁⢀⡤⣚⣵⣿⣿⣿⣿⣿⣿⣿⠏⠀⠀⠀⢻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄⠈⠲⣄⠈⣳⣇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⢿⣶⣴⣉⣀⣴⣫⣾⣿⣿⣿⣿⣿⡟⣿⣿⠋⠀⠀⠀⠀⠀⢿⣿⣿⣿⣿⠘⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣆⡈⢧⡈⢙⣆⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡟⢸⣿⠇⠀⠀⠀⠀⠀⠀⠀⢻⣿⣿⣿⠀⠘⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡀⠙⣄⠹⣦⡀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⣰⠋⠀⡙⣿⣿⣿⣿⣿⣿⣿⣿⣿⠀⣸⣟⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⠀⠀⠘⣿⣿⣿⡿⣿⣿⣿⣿⣿⣿⡟⢿⡜⣎⢦⠙⣷⡀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⡼⠃⢠⣯⣾⣿⣿⣿⣿⣿⣿⣿⣿⠁⠀⣻⡧⣀⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣿⢀⣤⠶⢻⣿⣿⡷⢿⣿⣿⣿⣿⣿⣿⣴⡿⡜⣾⡇⠈⣷⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⣼⠁⢠⣿⣿⠟⠋⣽⣿⣿⣿⣿⣿⣧⠶⠚⢻⡏⠛⠲⢦⣀⠀⠀⣠⠀⠀⠀⢿⣿⠋⠀⠀⠸⣿⣿⠀⢸⣿⣿⣿⣿⣿⣿⣿⡅⠙⠀⠘⣄⠙⣧⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢸⠃⠀⣼⡟⠁⠀⣠⣿⣿⣿⣿⣿⣿⠁⠀⠀⠈⢇⠀⠀⠉⠈⠑⠀⠙⢦⠀⠀⢸⡏⠀⢀⣠⣶⣿⠇⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣄⠀⠀⢸⠀⠸⡇⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢸⠀⠀⡇⠁⠄⣰⣿⣿⣿⣿⣿⣿⣇⠀⠀⠠⣄⣿⣶⣦⣄⡄⠀⠀⢄⣿⠆⠀⠘⠃⣰⣿⣷⡿⠿⠶⣦⡀⣿⣿⢻⣿⣿⣿⣿⡝⠻⣦⣠⠀⠇⠀⢳⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢸⠇⠀⢁⣴⡾⠿⢻⣿⣿⣿⣿⣿⣿⠀⣠⣾⠟⠉⠠⠶⠛⠇⠀⠀⣿⠁⠀⠀⠀⠈⠛⣙⣉⣉⣀⣠⡴⠛⣿⡏⣿⣿⣿⣿⣿⡇⠀⠀⠙⠈⢡⠀⣼⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⡖⣾⠄⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣟⢿⡇⠀⠁⠀⠀⠀⠀⠀⠀⠀⠀⠉⠣⠘⠂⠀⣀⣐⣀⣈⣁⡤⠤⠷⠶⣟⠀⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠱⠀⣧⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠁⢯⡆⠐⡄⠀⠀⠀⣾⣿⡇⣿⣿⣿⣆⢹⣷⠞⠚⠋⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠁⠀⠀⢀⠀⠀⢀⠀⢸⢀⣿⣿⣿⣿⠹⣇⠀⠀⠀⠀⡇⠀⣸⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢸⡃⠀⢳⢰⡀⣄⠈⣿⡀⣼⣛⢻⡏⣿⠃⠀⡆⠀⢠⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⡇⠀⣸⡤⢸⢸⡿⣿⢻⣿⡄⠉⠀⠀⠀⢸⠀⢠⡏⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⢧⠀⠈⣧⢷⡙⣮⢯⡧⣇⣯⣷⢹⣸⡆⠦⢽⣄⣘⡆⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠤⠤⠒⠚⡟⠋⠹⢀⡟⡾⣾⣿⢸⠈⢻⣦⣄⣠⢄⡟⣀⡞⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠈⢣⣤⠘⢿⡻⠈⠉⠁⠹⣜⢯⡓⢧⢳⡀⢸⡁⠀⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠀⢀⡼⣽⢗⣫⢏⡞⠀⠛⠿⡿⢃⡞⠀⡞⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠳⣅⠀⠝⣆⠺⣔⢴⣬⣳⢭⣩⣦⢳⣄⠀⠀⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⡞⣱⢗⣋⡽⢋⡀⠀⠀⡀⣠⠊⣰⡜⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠢⣄⠈⢳⣌⡛⠋⠉⠁⠀⠈⠳⢼⡷⢤⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣤⡾⢋⣴⡿⠉⠱⣶⠿⢟⡵⣺⠞⢁⣴⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠓⠤⣀⢀⠀⢦⡿⣔⠯⣷⠆⢻⣶⣬⣳⠲⠤⣄⣀⣀⣀⣤⠤⠤⢖⡻⣟⣭⣴⣿⠏⢳⣺⠴⢀⡀⢉⡜⡁⣠⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠻⢥⣀⠉⠻⣋⠀⠀⠈⠓⢻⢎⠙⠒⠯⣄⡀⢀⣐⡶⠾⠛⠋⡽⣸⠃⠉⠀⠀⠀⢚⡩⠞⢡⣾⠟⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⡬⠵⣶⡤⣄⡐⠦⠄⢸⢸⠀⠀⠀⠀⠉⠉⠀⠀⠀⠀⣸⠁⡏⠄⣀⣀⣤⠮⣭⣤⠚⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⡾⢃⣴⣿⣿⣿⣿⣿⣷⣦⡟⢸⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⡏⠀⣷⣛⣉⣬⣤⣤⡈⠹⢳⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⣠⠴⠚⠉⠛⠒⢲⡏⣰⣿⣿⣿⣿⣿⣿⣿⣿⣿⠃⡞⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣧⠀⢻⣿⣿⣿⣿⣿⣿⣧⠈⠙⠦⣄⡤⠴⠦⣤⡀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⢀⡞⢉⣴⣾⣿⣿⣷⣿⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⡏⣰⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⡀⠸⣿⣿⣿⣿⣿⣿⣿⣷⣄⣤⣤⣤⣴⣶⣭⡙⢦⡀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⢠⠏⣠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠟⡴⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢳⡀⠹⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡄⠱⡄⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⡟⢠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡫⠞⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠙⢤⡙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠀⣿⡀⠀⠀⠀⠀
+⠀⠀⢀⡴⠞⣡⣬⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠻⠥⠯⢤⣄⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⣀⣤⠤⠽⠦⠭⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡞⢿⣦⡀⠀⠀
+⠀⣰⠏⣡⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⡀⠀⠀⠀⠀⠉⠙⠲⢤⠀⠀⠀⠀⠤⠒⠋⠉⠁⠀⠀⠀⠀⠀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣜⠛⣆⠀
+⠼⠁⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣆⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡆⠘⢆
+*/
+
+/*
+ * Runs ONCE. Converts the NHPN highway JSON (I90_WA_ID.json) into a plain CSV
+ * lookup file indexed by geohash. No database is allowed.
+ *
+ *   JSON Reader -> Segment Filter -> Segment Splitter -> Geohash Indexer -> Lookup File Writer
+ *
+ * Output CSV (one row per highway point, sorted by geohash, FR-03 / FR-04):
+ *     GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL
+ *     c2kz3,I90,16,0.0,6.825,47.709889,-116.993985,10
+ *
+ * Facts about the provided JSON (checked):
+ *   - Top level is {"type":"FeatureCollection","features":[ ... ]}
+ *   - 1275 features: 1148 Washington (STFIPS "53") and 127 Idaho (STFIPS "16")
+ *   - Every geometry is a "LineString"
+ *   - Each feature has exactly: geometry, SIGN1, STFIPS, BEGMP, ENDMP
+ *   - IMPORTANT: coordinates are [LONGITUDE, LATITUDE] (longitude first!)
+ *
+ * Usage: java Hi_Chan.Preprocessor I90_WA_ID.json segments.csv
+ */
+public class Preprocessor {
+
+    public static class RoadFeature {
+        public String route;                 // SIGN1, e.g. "I90"
+        public String stfips;                // "53" or "16"
+        public double begMp;                 // BEGMP
+        public double endMp;                 // ENDMP
+        public List<double[]> coordinates;   // each double[] is {lon, lat}, same order as the file
+
+        // Constructor / Stores all the road data
+        public RoadFeature(String route, String stfips, double begMp, double endMp, List<double[]> coordinates) {
+
+            // Routes / States
+            this.route = route;
+            this.stfips = stfips;
+
+            // Coordinates (makes sure there's no mean nullPointers :/ )
+            this.coordinates = (coordinates == null) ? new ArrayList<>() : coordinates;
+
+            // Points
+            this.begMp = begMp;
+            this.endMp = endMp;
+        } // end of RoadFeature
+
+        // Parses output / Example: (I90 16 MP 0.0-6.825)
+        @Override
+        public String toString() {
+            int count = (coordinates == null) ? 0 : coordinates.size();
+            return route + " " + stfips + " MP " + begMp + "-" + endMp + " (" + count + " points)";
+
+        } // end of toString
+    } // end of RoadFeature
+
+    // Gets the JSON / Parses it / Sends it to output
+    // Any problem prints one line, ERROR:<file>:<reason>, and exits with status 1 (NFR-U1, NFR-U2)
+    public static void main(String[] args) {
+        if(args.length == 2) {
+            // Remember which file name is being checked so an invalid one names itself
+            String file = args[0];
+            try {
+                Path input = Paths.get(args[0]).toAbsolutePath().normalize();
+                file = args[1];
+                Path output = Paths.get(args[1]).toAbsolutePath().normalize();
+                if (input.equals(output) || (Files.exists(input) && Files.exists(output) && Files.isSameFile(input, output))) {
+                    System.err.println("ERROR:" + args[1] + ":output file is an input file");
+                    System.exit(1);
+                    return;
+                }
+            } catch (InvalidPathException e) {
+                System.err.println("ERROR:" + file + ":invalid file name");
+                System.exit(1);
+                return;
+            } catch (IOException e) {
+                System.err.println("ERROR:" + args[1] + ":cannot write file");
+                System.exit(1);
+                return;
+            }
+
+            // Get JSON
+            String json;
+            try {
+                json = readJsonFile(args[0]);
+            } catch (NoSuchFileException e) {
+                System.err.println("ERROR:" + args[0] + ":file not found");
+                System.exit(1);
+                return;
+            } catch (IOException | InvalidPathException e) {
+                System.err.println("ERROR:" + args[0] + ":file not readable");
+                System.exit(1);
+                return;
+            } // end of try catch
+
+            if (json.trim().isEmpty()) {
+                System.err.println("ERROR:" + args[0] + ":file empty");
+                System.exit(1);
+                return;
+            } // end of if
+
+            // Parse
+            List<RoadFeature> features;
+            try {
+                features = parseFeatures(json);
+            } catch (RuntimeException e) {
+                // oopsie was made while parsing (bad number, missing field, etc.)
+                System.err.println("ERROR:" + args[0] + ":bad value in JSON");
+                System.exit(1);
+                return;
+            } // end of try catch
+
+            // A cut-off file would give only part of the road, so it counts as no features
+            if (features.isEmpty() || !isComplete(json)) {
+                System.err.println("ERROR:" + args[0] + ":no road features found");
+                System.exit(1);
+                return;
+            }
+
+            // Filter, split at 10-mile marks, geohash, sort
+            List<RoadFeature> kept = filterSegments(features);
+            List<HighwaySegment> rows = splitAtChannelBoundaries(kept);
+            computeGeohashes(rows, GeoHash.DEFAULT_PRECISION);
+            rows = buildSegments(rows);
+
+            // Output
+            try {
+                writeCsv(rows, args[1]);
+            } catch (IOException | InvalidPathException e) {
+                System.err.println("ERROR:" + args[1] + ":cannot write file");
+                System.exit(1);
+                return;
+            } // end of try catch
+
+            System.out.println("Read " + features.size() +
+                    " features, wrote " + rows.size() + " rows"); // verify it worked via the print
+
+        } else {
+            // Wrong number of arguments so say how to run it and exit with an error code
+            System.err.println("Usage: java Hi_Chan.Preprocessor <input.json> <output.csv>");
+            System.exit(1);
+
+        } // end of if
+    } // end of main
+
+    // Reads the entire JSON file and turns it into one string
+    public static String readJsonFile(String path) throws IOException {
+
+        // Bob the Builder String
+        StringBuilder sb = new StringBuilder();
+
+        // Reads the file path (as UTF-8) and appends each line and creates a new line
+        // for each until line is null
+        try (BufferedReader br = Files.newBufferedReader(Paths.get(path), StandardCharsets.UTF_8)) {
+            String line;
+
+            while ((line = br.readLine()) != null)
+                sb.append(line).append("\n");
+
+        } // end of try
+
+        return sb.toString();
+    } // end of readJsonFile
+
+    // Breaks down each feature into smaller substrings called chunks
+    // Takes all those chunks at the end and returns them as a fully parsed array called features
+    // takes in JSON string and outputs I90 16 MP 0.0-6.825
+    public static List<RoadFeature> parseFeatures(String json) {
+
+        List<RoadFeature> features = new ArrayList<>();
+
+        // returns index of the geometry and returns -1 if not found
+        int start = json.indexOf("\"geometry\"");
+
+        // matches one number where -? is 0 or 1,
+        // d+ any digit one or more,
+        // .? is a decimal point,
+        // d* is zero or more,
+        // and the last part lets scientific notation like 1.2E-5 through
+        String number = "-?\\d+\\.?\\d*(?:[eE][-+]?\\d+)?";
+
+        // matches one inner [lon, lat] pair, an extra third value (like elevation) is allowed but ignored
+        // group 1 is longitude and group 2 is latitude
+        Pattern pairPattern = Pattern.compile("\\[\\s*(" + number + ")\\s*,\\s*(" + number + ")(?:\\s*,\\s*" + number + ")*\\s*\\]");
+
+        // while we still have geometry
+        while (start != -1) {
+
+            // Geometry
+            // get next Geometry
+            int next = json.indexOf("\"geometry\"", start  +1);
+
+            // gives the text from start up to next and nothing more
+            String chunk = (next == -1) ? json.substring(start) : json.substring(start, next);
+
+            // Coordinates
+            // breaks the coordinates into a substring chunk
+            // (empty if the feature has no coordinates, like "geometry": null)
+            String coordText = "";
+            int coordKey = chunk.indexOf("\"coordinates\"");
+            int open = (coordKey == -1) ? -1 : chunk.indexOf("[", coordKey);
+
+            if (open != -1) {
+                int depth = 0; // how many brackets deep we are
+                int close = chunk.length();
+
+                // walks forward until the bracket that opened the coordinates is closed again
+                for (int i = open; i < chunk.length(); i++) {
+                    char c = chunk.charAt(i);
+
+                    if (c == '[') {
+                        depth++;
+
+                    } else if (c == ']') {
+                        depth--;
+
+                        if (depth == 0) {
+                            close = i + 1;
+                            break;
+                        } // end of if
+                    } // end of if
+                } // end of for
+
+                coordText = chunk.substring(open, close);
+            } // end of if
+
+            // cord list
+            List<double[]> coords = new ArrayList<>();
+
+            // takes previous pattern and checks for a match
+            Matcher matcher = pairPattern.matcher(coordText);
+
+            // while match is found
+            while (matcher.find()) {
+                double lon = Double.parseDouble(matcher.group(1)); // first is always longitude then adds to parse
+                double lat = Double.parseDouble(matcher.group(2)); // the next number is always latitude
+                coords.add(new double[]{ lon, lat }); // adds both to array list
+
+            } // end of while
+
+            // Last Fields
+            String route  = getValue(chunk, "SIGN1");
+            String stfips = getValue(chunk, "STFIPS");
+            String begText = getValue(chunk, "BEGMP");
+            String endText = getValue(chunk, "ENDMP");
+
+            // only keep the feature if every field was actually there (skips broken or null ones)
+            if (route != null && stfips != null && begText != null && endText != null) {
+                double begMp  = Double.parseDouble(begText);
+                double endMp  = Double.parseDouble(endText);
+
+                // creates the given feature one at a time and hands them to the array for storage
+                features.add(new RoadFeature(route, stfips, begMp, endMp, coords));
+
+            } // end of if
+
+            start = next;
+        } // end of while
+
+        return features; // yipee
+    } // end of parseFeatures
+
+    // Checks that every { and [ in the JSON is closed again, so a cut-off file is caught
+    // Brackets inside quoted text are ignored
+    public static boolean isComplete(String json) {
+        int depth = 0;
+        boolean inText = false;
+
+        for (int i = 0; i < json.length(); i++) {
+            char c = json.charAt(i);
+
+            if (inText) {
+                // a backslash escapes the next character, so \" does not end the text
+                if (c == '\\')
+                    i++;
+                else if (c == '"')
+                    inText = false;
+            } else if (c == '"') {
+                inText = true;
+            } else if (c == '{' || c == '[') {
+                depth++;
+            } else if (c == '}' || c == ']') {
+                depth--;
+
+                if (depth < 0)
+                    return false;
+            } // end of if
+        } // end of for
+
+        return depth == 0 && !inText;
+    } // end of isComplete
+
+
+    // Keeps only features on I-90 in Washingto nor Idaho and prints what we skip
+    public static List<RoadFeature> filterSegments(List<RoadFeature> features) {
+        List<RoadFeature> kept = new ArrayList<>(); // create new list
+
+        for (RoadFeature feature : features) { // for each feature
+            // if its in the states we want
+            if(HiChanConfig.HIGHWAY.equals(feature.route) && (HiChanConfig.STATE_WA.equals(feature.stfips) || HiChanConfig.STATE_ID.equals(feature.stfips)))
+                kept.add(feature); // add the feature
+            else
+                System.out.println("Skipped: "  + feature); // what was skipped
+
+        } // end of for
+
+        return kept; // yipee
+    } // end of filterSegments
+
+
+    public static List<HighwaySegment> splitAtChannelBoundaries(List<RoadFeature> features) {
+
+
+        List<HighwaySegment> rows = new ArrayList<>(); // new rows list
+
+        // LinkedHashMap keeps the groups in file order
+        // groups the pieces of each NHPN segment
+        Map<String, List<RoadFeature>> groups = new LinkedHashMap<>();// creating a new group
+
+        for (RoadFeature f : features) { // for each road feature
+            String key = f.route + "|" + f.stfips + "|" + f.begMp + "|" + f.endMp; // string together the features
+            groups.computeIfAbsent(key, k -> new ArrayList<>()).add(f); // add to f
+        } // end of for
+
+        for (List<RoadFeature> group : groups.values()) { // for each group
+            RoadFeature first = group.get(0); // every piece shares route, state and mileposts
+
+            // turn each piece west to east, sort the pieces west to east, then join them
+            List<List<double[]>> pieces = new ArrayList<>(); // new pieces list
+
+            for (RoadFeature f : group) { // for each group of roadfeatures
+                if (f.coordinates.isEmpty())
+                    continue; // nothing to add from an empty piece
+
+                List<double[]> piece = new ArrayList<>(f.coordinates); // new piece of cordinates
+
+                if (piece.get(0)[0] > piece.get(piece.size() - 1)[0]) // first lon east of last lon
+                    Collections.reverse(piece);
+                pieces.add(piece); //add them all at the end
+            } // end of for
+
+            pieces.sort(Comparator.comparingDouble(piece -> piece.get(0)[0])); // westernmost piece first
+
+            List<double[]> points = new ArrayList<>(); // new points list
+
+            for (List<double[]> piece : pieces) // for each piece
+                points.addAll(piece); // add them
+
+            if (points.isEmpty()) // if its empty then skip
+                continue; // group had no coordinates at all
+
+            // miles from the first point to each point across all the pieces
+            double[] distance = new double[points.size()]; // distnace in points
+
+            for (int i = 1; i < points.size(); i++) { // for each point
+                double[] a = points.get(i - 1);
+                double[] b = points.get(i);
+                // points are {lon, lat}, haversineMiles wants (lat, lon, lat, lon)
+                distance[i] = distance[i - 1] + GeoHash.haversineMiles(a[1], a[0], b[1], b[0]);
+            } // end of for
+
+            // every 10-mile mark strictly between BEGMP and ENDMP, and the point closest to it
+            int step = HiChanConfig.CHANNEL_MILES;
+            List<Integer> marks = new ArrayList<>(); // new marks list
+            List<Integer> splitAt = new ArrayList<>(); // index of the last point in each mark's channel
+            // love mark
+
+            for (int mark = ((int) Math.floor(first.begMp / step) + 1) * step; mark < first.endMp; mark += step) {
+                double target = mark - first.begMp; // miles from the first point to this mark
+
+                int best = 0;
+                for (int i = 1; i < distance.length; i++) { // for each distance
+                    if (Math.abs(distance[i] - target) < Math.abs(distance[best] - target))
+                        best = i;
+                } // end of for
+
+                // a later mark can never split before an earlier one
+                if (!splitAt.isEmpty() && best < splitAt.get(splitAt.size() - 1))
+                    best = splitAt.get(splitAt.size() - 1);
+
+                marks.add(mark);
+                splitAt.add(best);
+                // gotta love mark
+            } // end of for
+
+            // points past the last split get the channel at or above ENDMP
+            int lastChannel = HiChan.computeChannelNumber(first.endMp);
+
+            // one row per point, west to east, geohash left null for computeGeohashes
+            for (int i = 0; i < points.size(); i++) {
+                int channel = lastChannel;
+
+                for (int m = 0; m < marks.size(); m++) {
+                    if (i <= splitAt.get(m)) { // up to and including the split point
+                        channel = marks.get(m);
+                        break;
+                    } // end of if
+                } // end of for
+
+                double[] p = points.get(i);
+                rows.add(new HighwaySegment(null, first.route, first.stfips, first.begMp, first.endMp,
+                        p[1], p[0], channel)); // lat = p[1], lon = p[0]
+            } // end of for
+        } // end of for
+
+        return rows; // yipee
+    } // end of splitAtChannelBoundaries
+
+    // Geohash Indexer: sets each row's geohash from its own LAT and LON (latitude first)
+    public static void computeGeohashes(List<HighwaySegment> rows, int precision) {
+
+        // adding each point's geohash
+        for(HighwaySegment row : rows)
+            row.setGeohash(GeoHash.encode(row.getLat(), row.getLon(), precision));
+
+    } // end of computeGeohashes
+
+    // returns the rows sorted by geohash (FR-04)
+    public static List<HighwaySegment> buildSegments(List<HighwaySegment> rows) {
+        List<HighwaySegment> sorted = new ArrayList<>(rows);
+
+        sorted.sort(Comparator.comparing(HighwaySegment::getGeohash).thenComparingDouble(HighwaySegment::getBegMp));
+        // comparator that sorts alphabetically by geohash string using method reference, then when two rows have same geohash, the smaller BegMP goes first.
+
+        return sorted;
+    } // end of buildSegments
+
+    // outputs the CSV with a header and with the rows appended after
+    public static void writeCsv(List<HighwaySegment> rows, String path) throws IOException {
+        try (PrintWriter pw = new PrintWriter(new FileWriter(path))) {
+
+            // Header
+            pw.println("GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL");
+
+            // appends to rows from toCsvLine
+            for(HighwaySegment row : rows)
+                pw.println(row.toCsvLine());
+
+            if (pw.checkError())
+                throw new IOException("cannot write file");
+
+        } // end of try
+    } // end of writeCsv
+
+    // finds the value for a key in a chunk, returns null if the key isn't there
+    public static String getValue(String chunk, String key){
+
+        // where the key is and the colon right after it
+        int keyPos = chunk.indexOf("\"" + key + "\"");
+
+        // key isn't in this chunk so there is nothing to read
+        if (keyPos == -1)
+            return null;
+
+        int colon = chunk.indexOf(":", keyPos);
+
+        // no colon means the key has no value
+        if (colon == -1)
+            return null;
+
+        // the value ends at the next comma, closing brace or the end of the line
+        int comma = chunk.indexOf(",", colon);
+        int brace = chunk.indexOf("}", colon);
+        int newline = chunk.indexOf("\n", colon);
+
+        // finds the smallest of the three that actually exist
+        int end = -1;
+
+        if (comma != -1)
+            end = comma;
+
+        if (brace != -1 && (end == -1 || brace < end))
+            end = brace;
+
+        if (newline != -1 && (end == -1 || newline < end))
+            end = newline;
+
+        // If none were found the value runs to the end of the chunk
+        if (end == -1)
+            end = chunk.length();
+
+        // cuts it out strip spaces/\r and remove quotes
+        String value = chunk.substring(colon + 1, end).trim().replace("\"", "");
+
+        // an empty or null value counts as missing
+        if (value.isEmpty() || value.equals("null"))
+            return null;
+
+        return value;
+
+    } // end of getValue
+
+} // end of Hi_Chan.Preprocessor
+
+===== FILE: Team5_HiChan_Project/Testers/HiChanTester.java (CHANGED) =====
+package Testers;
+
+import Hi_Chan.*;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+/*
+ * Plain-Java tester for HiChan (no JUnit needed).
+ * Unit tests for each method (FR-05 to FR-14), the error messages (NFR-U1, NFR-U2), and
+ * end-to-end runs on the two provided GPS logs that check the Acceptance Test Plan
+ * (AT-04 to AT-14) and NFR-R1, NFR-R2, NFR-S1, NFR-P2, NFR-D1.
+ * main is tested by starting the real program, so its exit status and stderr are checked.
+ * Run from the project folder so res/ can be found.
+ *
+ *   Run: Testers.HiChanTester
+ */
+public class HiChanTester {
+
+    static int passed = 0;
+    static int failed = 0;
+
+    // ---------- tiny assertion helpers ----------
+    static void check(String name, boolean condition) {
+        if (condition) {
+            passed++;
+            System.out.println("  PASS  " + name);
+        } else {
+            failed++;
+            System.out.println("  FAIL  " + name);
+        }
+    } // end of check
+
+    static void checkEq(String name, Object expected, Object actual) {
+        boolean ok = (expected == null) ? actual == null : expected.equals(actual);
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkEq
+
+    // ---------- helpers that build test data ----------
+    static final String HEADER = "date time,latitude,longitude,altitude(m),speed(m/s),sat_used";
+    static final String LOOKUP_HEADER = "GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL";
+
+    // a highway point; geohash comes from its position
+    static HighwaySegment point(String stfips, double beg, double end, double lat, double lon, int channel) {
+        return new HighwaySegment(GeoHash.encode(lat, lon, 5), "I90", stfips, beg, end, lat, lon, channel);
+    } // end of point
+
+    // a parsed GPS record already matched to the given point
+    static GpsRecord matched(HighwaySegment seg, String channelId) {
+        GpsRecord r = GpsRecord.fromCsvLine("2026-09-22 23:00:00.000," + seg.getLat() + "," + seg.getLon() + ",600,25,20");
+        r.setSegment(seg);
+        r.setChannelId(channelId);
+        return r;
+    } // end of matched
+
+    static Map<String, List<HighwaySegment>> indexOf(HighwaySegment... points) {
+        Map<String, List<HighwaySegment>> index = new HashMap<>();
+        for (HighwaySegment p : points)
+            index.computeIfAbsent(p.getGeohash(), k -> new ArrayList<>()).add(p);
+        return index;
+    } // end of indexOf
+
+    static String gpsLine(String time, double lat, double lon) {
+        return "2026-09-22 " + time + "," + lat + "," + lon + ",600.0,25.0,20";
+    } // end of gpsLine
+
+    // Starts "java <mainClass> args" as its own program and returns
+    // {exit status, stdout, stderr}; JVM notices ("Picked up ...") are dropped
+    static Object[] exec(String mainClass, String... args) {
+        try {
+            String javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+            List<String> cmd = new ArrayList<>(List.of(javaBin, "-cp", System.getProperty("java.class.path"), mainClass));
+            cmd.addAll(Arrays.asList(args));
+            Path out = Files.createTempFile("hc_out_", ".txt"), err = Files.createTempFile("hc_err_", ".txt");
+            Process p = new ProcessBuilder(cmd).redirectOutput(out.toFile()).redirectError(err.toFile()).start();
+            if (!p.waitFor(120, java.util.concurrent.TimeUnit.SECONDS))
+                p.destroyForcibly();
+            String o = Files.readString(out), e = Files.readString(err);
+            Files.deleteIfExists(out);
+            Files.deleteIfExists(err);
+            StringBuilder cleanErr = new StringBuilder();
+            for (String line : e.split("\\R"))
+                if (!line.startsWith("Picked up ") && !line.isEmpty())
+                    cleanErr.append(line).append("\n");
+            return new Object[]{p.exitValue(), o, cleanErr.toString()};
+        } catch (Exception ex) {
+            return new Object[]{-1, "", "tester could not start the program: " + ex};
+        }
+    } // end of exec
+
+    // runs HiChan as a program
+    static Object[] runCapture(String... args) {
+        return exec("Hi_Chan.HiChan", args);
+    } // end of runCapture
+
+    // builds the lookup file with the Preprocessor program; returns its exit status
+    static int quietPreprocess(String json, String csv) {
+        return (Integer) exec("Hi_Chan.Preprocessor", json, csv)[0];
+    } // end of quietPreprocess
+
+    // a record for a line that couldn't be read (FR-14)
+    static GpsRecord bad(String line, String reason) {
+        GpsRecord r = new GpsRecord(line, null, 0, 0, 0, 0, 0);
+        r.setErrorText(reason);
+        return r;
+    } // end of bad
+
+    static Path findRes(String name) {
+        for (String dir : new String[]{"res", "../res", "Team5_HiChan_Project/res"}) {
+            Path p = Paths.get(dir, name);
+            if (Files.exists(p))
+                return p;
+        }
+        return null;
+    } // end of findRes
+
+    static String sha256(Path p) throws Exception {
+        byte[] d = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : d)
+            sb.append(String.format("%02x", b));
+        return sb.toString();
+    } // end of sha256
+
+    static void deleteTree(Path dir) throws IOException {
+        if (!Files.exists(dir))
+            return;
+        try (var walk = Files.walk(dir)) {
+            walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+        }
+    } // end of deleteTree
+
+    // ---------- computeChannelNumber (FR-08) ----------
+    static void testComputeChannelNumber() {
+        System.out.println("computeChannelNumber");
+
+        checkEq("milepost 0 -> 10", 10, HiChan.computeChannelNumber(0));
+        checkEq("milepost 6.8 -> 10", 10, HiChan.computeChannelNumber(6.8));
+        checkEq("milepost 10 -> 10 (inclusive upper bound)", 10, HiChan.computeChannelNumber(10));
+        checkEq("milepost 10.1 -> 20", 20, HiChan.computeChannelNumber(10.1));
+        checkEq("milepost 29.9 -> 30", 30, HiChan.computeChannelNumber(29.9));
+        checkEq("milepost 297.52 -> 300 (WA state line)", 300, HiChan.computeChannelNumber(297.52));
+        checkEq("milepost 6.825 -> 10", 10, HiChan.computeChannelNumber(6.825));
+    } // end of testComputeChannelNumber
+
+    // ---------- buildChannelId (FR-10, FR-13) ----------
+    static void testBuildChannelId() {
+        System.out.println("buildChannelId");
+
+        HighwaySegment wa = point("53", 280, 290, 47.66, -117.3, 290);
+        HighwaySegment id = point("16", 0, 6.825, 47.71, -116.99, 10);
+
+        checkEq("WA eastbound", "#I90WAEB_290", HiChan.buildChannelId(wa, "EB"));
+        checkEq("ID westbound", "#I90IDWB_10", HiChan.buildChannelId(id, "WB"));
+        checkEq("unknown direction gives ?? (FR-10)", "#I90WA??_290", HiChan.buildChannelId(wa, "??"));
+        checkEq("null direction gives ??", "#I90ID??_10", HiChan.buildChannelId(id, null));
+        checkEq("null point gives null", null, HiChan.buildChannelId(null, "EB"));
+        check("matches ^#I90(WA|ID)(EB|WB|\\?\\?)_\\d+$ (FR-13)",
+                Pattern.matches("^#I90(WA|ID)(EB|WB|\\?\\?)_\\d+$", HiChan.buildChannelId(wa, "??")));
+
+    } // end of testBuildChannelId
+
+    // ---------- determineDirection (FR-09, FR-10) ----------
+    static void testDetermineDirection() {
+        System.out.println("determineDirection");
+
+        HighwaySegment mp10 = point("53", 10, 11, 47.0, -118.0, 20);
+        HighwaySegment mp11 = point("53", 11, 12, 47.0, -117.9, 20);
+        HighwaySegment mp12 = point("53", 12, 13, 47.0, -117.8, 20);
+        HighwaySegment waEdge = point("53", 296, 297.52, 47.69, -117.05, 300);
+        HighwaySegment idStart = point("16", 0, 6.825, 47.70, -117.03, 10);
+
+        List<GpsRecord> up = List.of(matched(mp10, null), matched(mp11, null), matched(mp12, null));
+        checkEq("entry 0 is ??", "??", HiChan.determineDirection(up, 0));
+        checkEq("entry 1 is ?? (fewer than 3 readings)", "??", HiChan.determineDirection(up, 1));
+        checkEq("rising mileposts are EB", "EB", HiChan.determineDirection(up, 2));
+
+        List<GpsRecord> down = List.of(matched(mp12, null), matched(mp11, null), matched(mp10, null));
+        checkEq("falling mileposts are WB", "WB", HiChan.determineDirection(down, 2));
+
+        List<GpsRecord> east = List.of(matched(waEdge, null), matched(waEdge, null), matched(idStart, null));
+        checkEq("WA -> ID is EB even though milepost drops", "EB", HiChan.determineDirection(east, 2));
+
+        List<GpsRecord> west = List.of(matched(idStart, null), matched(idStart, null), matched(waEdge, null));
+        checkEq("ID -> WA is WB even though milepost rises", "WB", HiChan.determineDirection(west, 2));
+
+        // compares i with i-2, so a jittery middle reading doesn't matter (AD-6)
+        List<GpsRecord> jitter = List.of(matched(mp10, null), matched(mp12, null), matched(mp11, null));
+        checkEq("entry i vs entry i-2 (middle ignored)", "EB", HiChan.determineDirection(jitter, 2));
+
+        // same segment keeps the previous direction
+        List<GpsRecord> same = List.of(matched(mp11, "#I90WAWB_20"), matched(mp11, "#I90WAWB_20"), matched(mp11, null));
+        checkEq("same segment keeps previous direction", "WB", HiChan.determineDirection(same, 2));
+        List<GpsRecord> sameUnknown = List.of(matched(mp11, null), matched(mp11, "#I90WA??_20"), matched(mp11, null));
+        checkEq("same segment with no known direction stays ??", "??", HiChan.determineDirection(sameUnknown, 2));
+
+        // malformed lines are skipped when counting back
+        List<GpsRecord> withBad = List.of(matched(mp10, null), bad("bad", "x"),
+                matched(mp11, null), matched(mp12, null));
+        checkEq("malformed entries are skipped", "EB", HiChan.determineDirection(withBad, 3));
+        checkEq("only 2 valid entries is ?? ", "??", HiChan.determineDirection(withBad, 2));
+    } // end of testDetermineDirection
+
+    // ---------- findBestSegment (FR-06) ----------
+    static void testFindBestSegment() {
+        System.out.println("findBestSegment");
+
+        HighwaySegment near = point("53", 280, 282, 47.6600, -117.3000, 290);
+        HighwaySegment far = point("53", 282, 284, 47.6610, -117.2900, 290);
+        Map<String, List<HighwaySegment>> index = indexOf(near, far);
+
+        GpsRecord r = GpsRecord.fromCsvLine(gpsLine("23:00:00.000", 47.6601, -117.3001));
+        r.setGeohash(GeoHash.encode(r.getLatitude(), r.getLongitude(), 5));
+        check("nearest point in the reading's own cell", HiChan.findBestSegment(r, index, null) == near);
+
+        GpsRecord noHash = GpsRecord.fromCsvLine(gpsLine("23:00:00.000", 47.6601, -117.3001));
+        check("works before the geohash is set", HiChan.findBestSegment(noHash, index, null) == near);
+
+        // reading in an empty cell next to a cell with a point: neighbor fallback (AD-2)
+        double cellWidth = 360.0 / 8192;  // width of a precision-5 cell in degrees
+        GpsRecord edge = GpsRecord.fromCsvLine(gpsLine("23:00:00.000", 47.6600, -117.3000 + cellWidth));
+        Map<String, List<HighwaySegment>> only = indexOf(near);
+        check("neighbor cells searched when own cell is empty", HiChan.findBestSegment(edge, only, null) == near);
+
+        GpsRecord nowhere = GpsRecord.fromCsvLine(gpsLine("23:00:00.000", 10.0, 10.0));
+        checkEq("no point nearby gives null", null, HiChan.findBestSegment(nowhere, index, null));
+
+        // exact tie: same state as the previous point wins
+        HighwaySegment waTie = point("53", 297, 297.52, 47.6966, -117.0417, 300);
+        HighwaySegment idTie = point("16", 0, 0.5, 47.6966, -117.0417, 10);
+        GpsRecord atLine = GpsRecord.fromCsvLine(gpsLine("23:00:00.000", 47.6966, -117.0417));
+        check("tie goes to the previous state (ID)", HiChan.findBestSegment(atLine, indexOf(waTie, idTie), idTie) == idTie);
+        check("tie goes to the previous state (WA)", HiChan.findBestSegment(atLine, indexOf(idTie, waTie), waTie) == waTie);
+    } // end of testFindBestSegment
+
+    // ---------- backfillChannelIds (FR-12, FR-10) ----------
+    static void testBackfill() {
+        System.out.println("backfillChannelIds");
+
+        HighwaySegment a = point("53", 280, 290, 47.66, -117.3, 290);
+        HighwaySegment b = point("53", 290, 297.52, 47.69, -117.1, 300);
+
+        List<GpsRecord> recs = new ArrayList<>(List.of(matched(a, "#I90WA??_290"), matched(a, "#I90WA??_290"),
+                matched(b, "#I90WAEB_300"), matched(b, "#I90WA??_300"), bad("bad", "x")));
+        HiChan.backfillChannelIds(recs);
+        checkEq("entry 0 back-filled with first known direction", "#I90WAEB_290", recs.get(0).getChannelId());
+        checkEq("entry 1 back-filled", "#I90WAEB_290", recs.get(1).getChannelId());
+        checkEq("known ID unchanged", "#I90WAEB_300", recs.get(2).getChannelId());
+        checkEq("later ?? takes the most recent direction", "#I90WAEB_300", recs.get(3).getChannelId());
+        check("malformed line left alone", recs.get(4).getErrorText() != null && recs.get(4).getChannelId() == null);
+
+        List<GpsRecord> twoOnly = new ArrayList<>(List.of(matched(a, "#I90WA??_290"), matched(a, "#I90WA??_290")));
+        HiChan.backfillChannelIds(twoOnly);
+        checkEq("direction never known: ?? stays (FR-10)", "#I90WA??_290", twoOnly.get(1).getChannelId());
+    } // end of testBackfill
+
+    // ---------- processRecords (FR-06, FR-09, FR-11) ----------
+    static void testProcessRecords() {
+        System.out.println("processRecords");
+
+        HighwaySegment p1 = point("53", 280, 281, 47.6600, -117.3000, 290);
+        HighwaySegment p2 = point("53", 281, 282, 47.6600, -117.2700, 290);
+        HighwaySegment p3 = point("53", 282, 283, 47.6600, -117.2400, 290);
+        HighwaySegment p4 = point("53", 283, 284, 47.6600, -117.2100, 290);
+        Map<String, List<HighwaySegment>> index = indexOf(p1, p2, p3, p4);
+
+        List<GpsRecord> recs = new ArrayList<>();
+        recs.add(GpsRecord.fromCsvLine(gpsLine("23:00:00.000", 47.6600, -117.3000)));
+        recs.add(GpsRecord.fromCsvLine(gpsLine("23:00:10.000", 47.6600, -117.2700)));
+        recs.add(GpsRecord.fromCsvLine(gpsLine("23:00:20.000", 47.6600, -117.2400)));
+        recs.add(GpsRecord.fromCsvLine(gpsLine("23:00:30.000", 47.6600, -117.2400)));   // stopped
+        recs.add(bad("2026-09-22 23:00:40.000,bad", "expected 6 fields but found 2"));
+        recs.add(GpsRecord.fromCsvLine(gpsLine("23:00:50.000", 47.6600, -117.2100)));
+        recs.add(GpsRecord.fromCsvLine(gpsLine("23:01:00.000", 10.0, 10.0)));           // nowhere near I-90
+
+        HiChan.processRecords(recs, index);
+        checkEq("geohash set (precision 5)", GeoHash.encode(47.66, -117.3, 5), recs.get(0).getGeohash());
+        check("segment matched", recs.get(1).getSegment() == p2);
+        checkEq("first entry is ?? before back-fill", "#I90WA??_290", recs.get(0).getChannelId());
+        checkEq("third entry sets EB", "#I90WAEB_290", recs.get(2).getChannelId());
+        checkEq("stopped truck reuses the ID (FR-11)", recs.get(2).getChannelId(), recs.get(3).getChannelId());
+        check("malformed line untouched", recs.get(4).getErrorText() != null && recs.get(4).getSegment() == null);
+        checkEq("direction continues after a bad line", "#I90WAEB_290", recs.get(5).getChannelId());
+        checkEq("reading far from I-90 is marked", "no I-90 point near reading", recs.get(6).getErrorText());
+
+        HiChan.backfillChannelIds(recs);
+        checkEq("after back-fill no ?? remains", "#I90WAEB_290", recs.get(0).getChannelId());
+    } // end of testProcessRecords
+
+    // ---------- loadIndex (FR-04, NFR-U2) ----------
+    static void testLoadIndex() throws IOException {
+        System.out.println("loadIndex");
+
+        Path dir = Files.createTempDirectory("hichan_test_");
+        try {
+            Path good = dir.resolve("segments.csv");
+            Files.write(good, (LOOKUP_HEADER + "\n"
+                    + "c2kq9,I90,53,280.0,282.0,47.65,-117.37,290\n"
+                    + "c2kz3,I90,16,0.0,6.825,47.709889,-116.993985,10\n"
+                    + "c2kz3,I90,16,0.0,6.825,47.7099,-116.9936,10\n").getBytes());
+            Map<String, List<HighwaySegment>> index = HiChan.loadIndex(good.toString());
+            checkEq("two geohash cells", 2, index.size());
+            checkEq("two points in cell c2kz3", 2, index.get("c2kz3").size());
+            checkEq("point parsed", 290, index.get("c2kq9").get(0).getChannel());
+
+            Path crlf = dir.resolve("crlf.csv");
+            Files.write(crlf, new String(Files.readAllBytes(good)).replace("\n", "\r\n").getBytes());
+            checkEq("CRLF lookup file loads (NFR-D1)", 2, HiChan.loadIndex(crlf.toString()).size());
+
+            checkEq("missing file", "file not found", reasonOf(dir.resolve("nope.csv")));
+            Path empty = dir.resolve("empty.csv");
+            Files.write(empty, new byte[0]);
+            checkEq("empty file", "file empty", reasonOf(empty));
+            Path headerOnly = dir.resolve("header.csv");
+            Files.write(headerOnly, (LOOKUP_HEADER + "\n").getBytes());
+            checkEq("header with no rows", "file empty", reasonOf(headerOnly));
+            Path oldHeader = dir.resolve("old.csv");
+            Files.write(oldHeader, "GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP\nc2kx9p,I90,53,280.12,282.5\n".getBytes());
+            checkEq("old 5-column header", "wrong header line", reasonOf(oldHeader));
+            Path unsorted = dir.resolve("unsorted.csv");
+            Files.write(unsorted, (LOOKUP_HEADER + "\n"
+                    + "c2kz3,I90,16,0.0,6.825,47.709889,-116.993985,10\n"
+                    + "c2kq9,I90,53,280.0,282.0,47.65,-117.37,290\n").getBytes());
+            checkEq("unsorted file", "lookup file not sorted", reasonOf(unsorted));
+            Path badRow = dir.resolve("badrow.csv");
+            Files.write(badRow, (LOOKUP_HEADER + "\nc2kz3,I90,16,x,6.825,47.7,-116.9,10\n").getBytes());
+            checkEq("bad row", "bad row at line 2", reasonOf(badRow));
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testLoadIndex
+
+    static String reasonOf(Path lookup) {
+        try {
+            HiChan.loadIndex(lookup.toString());
+            return "no error";
+        } catch (IOException e) {
+            return e.getMessage();
+        }
+    } // end of reasonOf
+
+    // ---------- readGpsLog + writeOutput (FR-05, FR-12, FR-14, NFR-D1) ----------
+    static void testReadAndWrite() throws IOException {
+        System.out.println("readGpsLog and writeOutput");
+
+        Path dir = Files.createTempDirectory("hichan_test_");
+        try {
+            String l1 = gpsLine("23:00:00.000", 47.66, -117.30);
+            String bad = "2026-09-22 23:00:10.000,47.66";
+            String l3 = gpsLine("23:00:20.000", 47.66, -117.29);
+            Path log = dir.resolve("log.csv");
+            Files.write(log, (HEADER + "\r\n" + l1 + "\r\n" + bad + "\r\n\r\n" + l3 + "\r\n").getBytes());
+
+            List<GpsRecord> recs = HiChan.readGpsLog(log.toString());
+            checkEq("3 records (blank line skipped)", 3, recs.size());
+            checkEq("first record parsed", l1, recs.get(0).getOriginalLine());
+            check("bad line kept in its position (FR-14)", recs.get(1).getErrorText() != null);
+            checkEq("bad line reason", "expected 6 fields but found 2", recs.get(1).getErrorText());
+
+            recs.get(0).setChannelId("#I90WAEB_290");
+            recs.get(2).setChannelId("#I90WAEB_290");
+            Path out = dir.resolve("out.csv");
+            HiChan.writeOutput(recs, out.toString());
+            String written = new String(Files.readAllBytes(out), StandardCharsets.UTF_8);
+            String[] lines = written.split("\r\n");
+            checkEq("header + ,channel_id", HEADER + ",channel_id", lines[0]);
+            checkEq("line + Channel ID", l1 + ",#I90WAEB_290", lines[1]);
+            checkEq("bad line ends with SKIPPED-Error", bad + ",SKIPPED-Error:expected 6 fields but found 2", lines[2]);
+            check("CRLF input gives CRLF output (NFR-D1)", written.endsWith("\r\n") && !written.replace("\r\n", "").contains("\n"));
+
+            Path lf = dir.resolve("lf.csv");
+            Files.write(lf, (HEADER + "\n" + l1 + "\n").getBytes());
+            List<GpsRecord> lfRecs = HiChan.readGpsLog(lf.toString());
+            HiChan.writeOutput(lfRecs, out.toString());
+            check("LF input gives LF output", !new String(Files.readAllBytes(out)).contains("\r"));
+
+            Path wrong = dir.resolve("wrong.csv");
+            Files.write(wrong, ("time,lat,lon\n" + l1 + "\n").getBytes());
+            String why = null;
+            try {
+                HiChan.readGpsLog(wrong.toString());
+            } catch (IOException e) {
+                why = e.getMessage();
+            }
+            checkEq("wrong header rejected", "wrong header line", why);
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testReadAndWrite
+
+    // ---------- run(): usage and errors (NFR-U1, NFR-U2, NFR-S1) ----------
+    static void testRunErrors() throws IOException {
+        System.out.println("run errors");
+
+        Path dir = Files.createTempDirectory("hichan_test_");
+        try {
+            Path lookup = dir.resolve("segments.csv");
+            Files.write(lookup, (LOOKUP_HEADER + "\n"
+                    + point("53", 280.0, 282.0, 47.65, -117.37, 290).toCsvLine() + "\n").getBytes());
+            Path log = dir.resolve("log.csv");
+            Files.write(log, (HEADER + "\n" + gpsLine("23:00:00.000", 47.65, -117.37) + "\n").getBytes());
+            String out = dir.resolve("out.csv").toString();
+
+            Object[] r = runCapture(lookup.toString(), log.toString());
+            checkEq("two arguments exits 1", 1, r[0]);
+            check("usage message", ((String) r[2]).startsWith("Usage:"));
+
+            String missing = dir.resolve("missing.csv").toString();
+            r = runCapture(missing, log.toString(), out);
+            checkEq("missing lookup exits 1", 1, r[0]);
+            checkEq("missing lookup message", "ERROR:" + missing + ":file not found", ((String) r[2]).trim());
+            check("one line, no stack trace", ((String) r[2]).trim().split("\\R").length == 1 && !((String) r[2]).contains("Exception"));
+            check("no output file written", !Files.exists(Paths.get(out)));
+
+            r = runCapture(lookup.toString(), missing, out);
+            checkEq("missing GPS log message", "ERROR:" + missing + ":file not found", ((String) r[2]).trim());
+
+            Path empty = dir.resolve("empty.csv");
+            Files.write(empty, new byte[0]);
+            r = runCapture(lookup.toString(), empty.toString(), out);
+            checkEq("empty GPS log message", "ERROR:" + empty + ":file empty", ((String) r[2]).trim());
+
+            String before = new String(Files.readAllBytes(log));
+            r = runCapture(lookup.toString(), log.toString(), log.toString());
+            checkEq("output = input exits 1 (NFR-S1)", 1, r[0]);
+            check("output = input gives one ERROR line", ((String) r[2]).startsWith("ERROR:") && ((String) r[2]).trim().split("\\R").length == 1);
+            checkEq("input left unchanged", before, new String(Files.readAllBytes(log)));
+
+            r = runCapture(lookup.toString(), log.toString(), out);
+            checkEq("valid run exits 0", 0, r[0]);
+            check("output file written", Files.exists(Paths.get(out)));
+            check("nothing printed to stderr", ((String) r[2]).trim().isEmpty());
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testRunErrors
+
+    // ---------- end to end on the provided data (Acceptance Test Plan) ----------
+    static void testAcceptance() throws Exception {
+        System.out.println("acceptance scenarios on res/ data");
+
+        Path json = findRes("I90_WA_ID.json");
+        Path eb = findRes("20260922-160725 - I90EB.csv");
+        Path wb = findRes("20260922-131715 - I90WB.csv");
+        if (json == null || eb == null || wb == null) {
+            System.out.println("  SKIP  res/ files not found (run from the project folder)");
+            return;
+        }
+
+        Path dir = Files.createTempDirectory("hichan_test_");
+        try {
+            String lookup = dir.resolve("segments.csv").toString();
+            checkEq("Preprocessor builds the lookup file", 0, quietPreprocess(json.toString(), lookup));
+
+            String ebHash = sha256(eb), wbHash = sha256(wb);
+            Path ebOut = dir.resolve("I90EB_out.csv"), wbOut = dir.resolve("I90WB_out.csv");
+
+            long start = System.nanoTime();
+            Object[] r = runCapture(lookup, eb.toString(), ebOut.toString());
+            double seconds = (System.nanoTime() - start) / 1e9;
+            checkEq("EB run exits 0", 0, r[0]);
+            check("EB log labeled in under 5 s (NFR-P2)", seconds < 5);
+            checkEq("WB run exits 0", 0, runCapture(lookup, wb.toString(), wbOut.toString())[0]);
+
+            List<String> ebIn = Files.readAllLines(eb), ebLines = Files.readAllLines(ebOut);
+            List<String> wbIn = Files.readAllLines(wb), wbLines = Files.readAllLines(wbOut);
+
+            // AT-04, AT-05 (FR-05, FR-12)
+            checkEq("AT-04 EB: 128 entries plus header", 129, ebLines.size());
+            checkEq("AT-05 WB: 124 entries plus header", 125, wbLines.size());
+            check("AT-04 each EB line is the original plus one field", sameLinesPlusOne(ebIn, ebLines));
+            check("AT-05 each WB line is the original plus one field", sameLinesPlusOne(wbIn, wbLines));
+            checkEq("AT-04 original EB log unchanged (NFR-S1)", ebHash, sha256(eb));
+            checkEq("AT-05 original WB log unchanged (NFR-S1)", wbHash, sha256(wb));
+
+            // AT-07, AT-08 (FR-09)
+            check("AT-07 every EB Channel ID is EB", ids(ebLines).stream().allMatch(id -> id.contains("EB_")));
+            checkEq("AT-07 EB sequence", "[#I90WAEB_290, #I90WAEB_300, #I90IDEB_10]", runs(ids(ebLines)).toString());
+            check("AT-08 every WB Channel ID is WB", ids(wbLines).stream().allMatch(id -> id.contains("WB_")));
+            checkEq("AT-08 WB sequence", "[#I90IDWB_10, #I90WAWB_300, #I90WAWB_290]", runs(ids(wbLines)).toString());
+
+            // AT-09, AT-10: state-line crossings. In the NHPN data the WA/ID line on I-90 is at
+            // longitude -117.0417, so the EB crossing falls between 23:24:35 and 23:24:45.
+            checkEq("AT-09 23:24:25 is #I90WAEB_300", "#I90WAEB_300", idAt(ebLines, "23:24:25"));
+            checkEq("AT-09 23:24:35 is #I90WAEB_300 (still west of the line)", "#I90WAEB_300", idAt(ebLines, "23:24:35"));
+            checkEq("AT-09 23:24:45 is #I90IDEB_10 (direction stays EB)", "#I90IDEB_10", idAt(ebLines, "23:24:45"));
+            checkEq("AT-10 20:21:31 is #I90IDWB_10", "#I90IDWB_10", idAt(wbLines, "20:21:31"));
+            checkEq("AT-10 20:21:41 is #I90WAWB_300 (direction stays WB)", "#I90WAWB_300", idAt(wbLines, "20:21:41"));
+
+            // AT-13 (FR-13), NFR-R1
+            Pattern full = Pattern.compile("^#I90(WA|ID)(EB|WB)_\\d+$");
+            check("AT-13 every ID matches #I90<WA|ID><EB|WB>_<NN>, none contain ??",
+                    ids(ebLines).stream().allMatch(id -> full.matcher(id).matches())
+                            && ids(wbLines).stream().allMatch(id -> full.matcher(id).matches()));
+            checkEq("NFR-R1 100% of EB entries labeled", 128, ids(ebLines).size());
+            checkEq("NFR-R1 100% of WB entries labeled", 124, ids(wbLines).size());
+
+            // NFR-R2
+            Path again = dir.resolve("again.csv");
+            runCapture(lookup, eb.toString(), again.toString());
+            check("NFR-R2 same input gives identical output", Arrays.equals(Files.readAllBytes(ebOut), Files.readAllBytes(again)));
+
+            // AT-11 (FR-10): two_entries.csv
+            Path two = dir.resolve("two_entries.csv");
+            Files.write(two, String.join("\n", ebIn.subList(0, 3)).concat("\n").getBytes());
+            Path twoOut = dir.resolve("two_out.csv");
+            runCapture(lookup, two.toString(), twoOut.toString());
+            List<String> twoLines = Files.readAllLines(twoOut);
+            check("AT-11 both entries end with #I90WA??_290",
+                    twoLines.get(1).endsWith(",#I90WA??_290") && twoLines.get(2).endsWith(",#I90WA??_290"));
+
+            // AT-12 (FR-11): stopped.csv, 5 repeated readings
+            List<String> stopped = new ArrayList<>(ebIn.subList(0, 51));
+            String[] p = ebIn.get(50).split(",");
+            for (int k = 1; k <= 5; k++)
+                stopped.add("2026-09-22 23:15:2" + k + ".000," + p[1] + "," + p[2] + "," + p[3] + ",0.0," + p[5]);
+            stopped.addAll(ebIn.subList(51, 60));
+            Path stop = dir.resolve("stopped.csv");
+            Files.write(stop, (String.join("\n", stopped) + "\n").getBytes());
+            Path stopOut = dir.resolve("stopped_out.csv");
+            runCapture(lookup, stop.toString(), stopOut.toString());
+            List<String> stopIds = ids(Files.readAllLines(stopOut));
+            String before = stopIds.get(49);
+            boolean allSame = true;
+            for (int k = 50; k < 55; k++)
+                if (!stopIds.get(k).equals(before))
+                    allSame = false;
+            check("AT-12 all 5 repeated entries keep the ID of the reading before the stop", allSame);
+
+            // AT-14 (FR-14): bad_line.csv
+            List<String> badLog = new ArrayList<>(ebIn);
+            badLog.set(20, "2026-09-22 23:10:35.000,47.65368873,,582.083,28.12,24");
+            Path badFile = dir.resolve("bad_line.csv");
+            Files.write(badFile, (String.join("\n", badLog) + "\n").getBytes());
+            Path badOut = dir.resolve("bad_out.csv");
+            checkEq("AT-14 HiChan finishes", 0, runCapture(lookup, badFile.toString(), badOut.toString())[0]);
+            List<String> badLines = Files.readAllLines(badOut);
+            check("AT-14 bad line stays in place ending SKIPPED-Error:<description>",
+                    badLines.get(20).startsWith(badLog.get(20) + ",SKIPPED-Error:")
+                            && badLines.get(20).length() > (badLog.get(20) + ",SKIPPED-Error:").length());
+            long labeled = badLines.stream().skip(1).filter(l -> l.matches(".*,#I90(WA|ID)(EB|WB)_\\d+$")).count();
+            checkEq("AT-14 every other entry labeled", 127L, labeled);
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testAcceptance
+
+    // ---------- labelRecord window (NFR-C2) ----------
+    static void testDirectionWindow() {
+        System.out.println("labelRecord window (NFR-C2)");
+
+        // 60 readings in one segment, then the segment changes
+        List<HighwaySegment> points = new ArrayList<>();
+        for (int k = 0; k < 60; k++)
+            points.add(point("53", 280, 282, 47.6600, -117.3000 + k * 0.0001, 290));
+        HighwaySegment next = point("53", 282, 284, 47.6600, -117.2900, 290);
+        points.add(next);
+        Map<String, List<HighwaySegment>> index = indexOf(points.toArray(new HighwaySegment[0]));
+
+        List<GpsRecord> window = new ArrayList<>();
+        List<GpsRecord> all = new ArrayList<>();
+        int largest = 0;
+        for (HighwaySegment p : points) {
+            GpsRecord r = GpsRecord.fromCsvLine(gpsLine("23:00:00.000", p.getLat(), p.getLon()));
+            HiChan.labelRecord(r, window, index);
+            all.add(r);
+            largest = Math.max(largest, window.size());
+        }
+        checkEq("window holds the 60 readings of the segment", 60, largest);
+        checkEq("segment change drops older readings, keeps two back", 3, window.size());
+        checkEq("readings in one segment stay ?? before back-fill", "#I90WA??_290", all.get(59).getChannelId());
+        checkEq("segment change gives EB", "#I90WAEB_290", all.get(60).getChannelId());
+
+        // the window gives the same IDs as labeling the whole list
+        List<GpsRecord> again = new ArrayList<>();
+        for (HighwaySegment p : points)
+            again.add(GpsRecord.fromCsvLine(gpsLine("23:00:00.000", p.getLat(), p.getLon())));
+        HiChan.processRecords(again, index);
+        boolean same = true;
+        for (int k = 0; k < all.size(); k++)
+            if (!all.get(k).getChannelId().equals(again.get(k).getChannelId()))
+                same = false;
+        check("processRecords gives the same IDs", same);
+    } // end of testDirectionWindow
+
+    // ---------- labelLog streaming (NFR-C2, FR-12, NFR-D1) ----------
+    static void testLabelLog() throws IOException {
+        System.out.println("labelLog");
+
+        Path dir = Files.createTempDirectory("hichan_test_");
+        try {
+            HighwaySegment p1 = point("53", 280, 281, 47.6600, -117.3000, 290);
+            HighwaySegment p2 = point("53", 281, 282, 47.6600, -117.2700, 290);
+            HighwaySegment p3 = point("53", 282, 283, 47.6600, -117.2400, 290);
+            Map<String, List<HighwaySegment>> index = indexOf(p1, p2, p3);
+            String l1 = gpsLine("23:00:00.000", 47.66, -117.30);
+            String l2 = gpsLine("23:00:10.000", 47.66, -117.27);
+            String l3 = gpsLine("23:00:20.000", 47.66, -117.24);
+
+            Path crlf = dir.resolve("my log (1).txt");
+            Files.write(crlf, (HEADER + "\r\n" + l1 + "\r\nbad\r\n" + l2 + "\r\n" + l3 + "\r\n").getBytes());
+            Path out = dir.resolve("out file.csv");
+            int[] counts = HiChan.labelLog(crlf.toString(), out.toString(), index);
+            checkEq("labeled count", 3, counts[0]);
+            checkEq("total count includes the bad line", 4, counts[1]);
+            checkEq("CRLF output with back-filled IDs", HEADER + ",channel_id\r\n" + l1 + ",#I90WAEB_290\r\n"
+                    + "bad,SKIPPED-Error:expected 6 fields but found 1\r\n" + l2 + ",#I90WAEB_290\r\n" + l3 + ",#I90WAEB_290\r\n",
+                    new String(Files.readAllBytes(out), StandardCharsets.UTF_8));
+
+            Path lf = dir.resolve("lf");
+            Files.write(lf, (HEADER + "\n" + l1 + "\n" + l2 + "\n").getBytes());
+            HiChan.labelLog(lf.toString(), out.toString(), index);
+            checkEq("LF output, direction never known keeps ??", HEADER + ",channel_id\n" + l1 + ",#I90WA??_290\n"
+                    + l2 + ",#I90WA??_290\n", new String(Files.readAllBytes(out), StandardCharsets.UTF_8));
+
+            Path headerOnly = dir.resolve("header.csv");
+            Files.write(headerOnly, (HEADER + "\n").getBytes());
+            Path none = dir.resolve("none.csv");
+            String why = null;
+            try {
+                HiChan.labelLog(headerOnly.toString(), none.toString(), index);
+            } catch (IOException e) {
+                why = e.getMessage();
+            }
+            checkEq("header only is file empty", "file empty", why);
+            check("no output written for an empty log", !Files.exists(none));
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testLabelLog
+
+    // ---------- point mode (FR-15) ----------
+    static void testPointMode() throws Exception {
+        System.out.println("point mode (FR-15)");
+
+        checkEq("parse latitude", 47.5, HiChan.parseCoordinate("47.5", "latitude", 90));
+        String why = null;
+        try {
+            HiChan.parseCoordinate("91", "latitude", 90);
+        } catch (IllegalArgumentException e) {
+            why = e.getMessage();
+        }
+        checkEq("latitude out of range", "latitude out of range", why);
+
+        // exact tie between WA 300 and ID 10: the next-nearest point decides
+        HighwaySegment waTie = point("53", 297, 297.52, 47.6966, -117.0417, 300);
+        HighwaySegment idTie = point("16", 0, 0.5, 47.6966, -117.0417, 10);
+        HighwaySegment waNext = point("53", 297, 297.52, 47.6960, -117.0440, 300);
+        HighwaySegment idNext = point("16", 0, 0.5, 47.6970, -117.0390, 10);
+        checkEq("tie goes to the next-nearest point (WA)", "#I90WA??_300",
+                HiChan.labelPoint(47.6965, -117.0420, indexOf(idTie, waTie, waNext, idNext)));
+        checkEq("tie goes to the next-nearest point (ID)", "#I90ID??_10",
+                HiChan.labelPoint(47.6967, -117.0414, indexOf(waTie, idTie, waNext, idNext)));
+        checkEq("no point nearby gives null", null, HiChan.labelPoint(10.0, 10.0, indexOf(waTie)));
+
+        // a lookup file with longer geohashes is used at its own precision
+        HighwaySegment longHash = new HighwaySegment(GeoHash.encode(47.66, -117.3, 7), "I90", "53", 280, 282, 47.66, -117.3, 290);
+        checkEq("lookup precision longer than config", "#I90WA??_290",
+                HiChan.labelPoint(47.6601, -117.3001, indexOf(longHash)));
+
+        Path json = findRes("I90_WA_ID.json");
+        if (json == null) {
+            System.out.println("  SKIP  res/ files not found (run from the project folder)");
+            return;
+        }
+        Path dir = Files.createTempDirectory("hichan_test_");
+        try {
+            String lookup = dir.resolve("segments.csv").toString();
+            quietPreprocess(json.toString(), lookup);
+            String hash = sha256(Paths.get(lookup));
+
+            Object[] r = runCapture("-p", "47.65384674", "-117.3701775", lookup);
+            checkEq("WA point exits 0", 0, r[0]);
+            checkEq("WA point", "#I90WA??_290", ((String) r[1]).trim());
+            checkEq("ID point", "#I90ID??_10", ((String) runCapture("-p", "47.71314203", "-116.9488803", lookup)[1]).trim());
+            checkEq("border tie, next-nearest point is WA", "#I90WA??_300",
+                    ((String) runCapture("-p", "47.69644256", "-117.0429058", lookup)[1]).trim());
+
+            r = runCapture("-p", "40.0", "-100.0", lookup);
+            checkEq("far from I-90 exits 1", 1, r[0]);
+            checkEq("far from I-90 message", "ERROR:40.0,-100.0:no I-90 point near location", ((String) r[2]).trim());
+            r = runCapture("-p", "abc", "-117.37", lookup);
+            checkEq("bad latitude exits 1", 1, r[0]);
+            checkEq("bad latitude message", "ERROR:abc:latitude not a number", ((String) r[2]).trim());
+            checkEq("bad longitude message", "ERROR:abc:longitude not a number",
+                    ((String) runCapture("-p", "47.6", "abc", lookup)[2]).trim());
+            checkEq("longitude out of range message", "ERROR:181:longitude out of range",
+                    ((String) runCapture("-p", "47.6", "181", lookup)[2]).trim());
+            String missing = dir.resolve("missing.csv").toString();
+            checkEq("missing lookup message", "ERROR:" + missing + ":file not found",
+                    ((String) runCapture("-p", "47.6", "-117.3", missing)[2]).trim());
+            r = runCapture("-p", "47.6", "-117.3");
+            checkEq("wrong argument count exits 1", 1, r[0]);
+            check("usage shows both forms", ((String) r[2]).startsWith("Usage:") && ((String) r[2]).contains("-p"));
+            checkEq("lookup file unchanged", hash, sha256(Paths.get(lookup)));
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testPointMode
+
+    // ---------- invalid file names name the right file (NFR-U2) ----------
+    static void testInvalidNames() throws IOException {
+        System.out.println("invalid file names");
+
+        // < and > are only invalid in Windows file names
+        if (File.separatorChar != '\\') {
+            System.out.println("  SKIP  only checked on Windows");
+            return;
+        }
+        Path dir = Files.createTempDirectory("hichan_test_");
+        try {
+            Path lookup = dir.resolve("segments.csv");
+            Files.write(lookup, (LOOKUP_HEADER + "\n"
+                    + point("53", 280.0, 282.0, 47.65, -117.37, 290).toCsvLine() + "\n").getBytes());
+            String out = dir.resolve("out.csv").toString();
+            checkEq("invalid lookup name", "ERROR:bad<1>.csv:invalid file name",
+                    ((String) runCapture("bad<1>.csv", lookup.toString(), out)[2]).trim());
+            checkEq("invalid GPS log name", "ERROR:bad<2>.csv:invalid file name",
+                    ((String) runCapture(lookup.toString(), "bad<2>.csv", out)[2]).trim());
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testInvalidNames
+
+    // Channel IDs (last field) of every data line that has one
+    static List<String> ids(List<String> lines) {
+        List<String> out = new ArrayList<>();
+        for (String l : lines.subList(1, lines.size())) {
+            String last = l.substring(l.lastIndexOf(',') + 1);
+            if (last.startsWith("#"))
+                out.add(last);
+        }
+        return out;
+    } // end of ids
+
+    // the distinct IDs in order, with repeats collapsed
+    static List<String> runs(List<String> ids) {
+        List<String> out = new ArrayList<>();
+        for (String id : ids)
+            if (out.isEmpty() || !out.get(out.size() - 1).equals(id))
+                out.add(id);
+        return out;
+    } // end of runs
+
+    static String idAt(List<String> lines, String time) {
+        for (String l : lines)
+            if (l.contains(" " + time + "."))
+                return l.substring(l.lastIndexOf(',') + 1);
+        return null;
+    } // end of idAt
+
+    static boolean sameLinesPlusOne(List<String> in, List<String> out) {
+        if (in.size() != out.size())
+            return false;
+        if (!out.get(0).equals(in.get(0) + ",channel_id"))
+            return false;
+        for (int i = 1; i < in.size(); i++) {
+            String o = out.get(i);
+            if (!o.startsWith(in.get(i) + ",") || o.substring(in.get(i).length() + 1).contains(","))
+                return false;
+        }
+        return true;
+    } // end of sameLinesPlusOne
+
+    interface Test {
+        void run() throws Exception;
+    } // end of Test
+
+    // ---------- run everything ----------
+    public static int runAll() {
+        passed = 0;
+        failed = 0;
+        System.out.println("=== HiChanTester ===");
+        Test[] tests = {
+                HiChanTester::testComputeChannelNumber,
+                HiChanTester::testBuildChannelId,
+                HiChanTester::testDetermineDirection,
+                HiChanTester::testFindBestSegment,
+                HiChanTester::testBackfill,
+                HiChanTester::testProcessRecords,
+                HiChanTester::testLoadIndex,
+                HiChanTester::testReadAndWrite,
+                HiChanTester::testRunErrors,
+                HiChanTester::testAcceptance,
+                HiChanTester::testDirectionWindow,
+                HiChanTester::testLabelLog,
+                HiChanTester::testPointMode,
+                HiChanTester::testInvalidNames
+        };
+        for (Test t : tests) {
+            try {
+                t.run();
+            } catch (Throwable e) {
+                failed++;
+                System.out.println("  FAIL  test crashed: " + e);
+            }
+        }
+        System.out.println("Passed: " + passed + "   Failed: " + failed);
+        return failed;
+    } // end of runAll
+
+    public static void main(String[] args) {
+        if (runAll() > 0)
+            System.exit(1);
+    } // end of main
+} // end of HiChanTester
+
+===== FILE: Team5_HiChan_Project/Testers/HiChanConfigTester.java (CHANGED) =====
+package Testers;
+
+import Hi_Chan.HiChanConfig;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+
+/*
+ * Plain-Java tester for HiChanConfig (no JUnit needed).
+ * Every constant must hold the value from the Requirements Specification v2.1 (NFR-M2).
+ *
+ *   Run: Testers.HiChanConfigTester
+ */
+public class HiChanConfigTester {
+
+    static int passed = 0;
+    static int failed = 0;
+
+    // ---------- tiny assertion helpers ----------
+    static void check(String name, boolean condition) {
+        if (condition) {
+            passed++;
+            System.out.println("  PASS  " + name);
+        } else {
+            failed++;
+            System.out.println("  FAIL  " + name);
+        }
+    } // end of check
+
+    static void checkEq(String name, Object expected, Object actual) {
+        boolean ok = (expected == null) ? actual == null : expected.equals(actual);
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkEq
+
+    // ---------- values from the spec ----------
+    static void testValues() {
+        System.out.println("constant values");
+
+        checkEq("HIGHWAY is I90 (FR-02)", "I90", HiChanConfig.HIGHWAY);
+        checkEq("STATE_WA is 53", "53", HiChanConfig.STATE_WA);
+        checkEq("STATE_ID is 16", "16", HiChanConfig.STATE_ID);
+        checkEq("GEOHASH_PRECISION is 5 (AD-2)", 5, HiChanConfig.GEOHASH_PRECISION);
+        checkEq("CHANNEL_MILES is 10 (FR-07)", 10, HiChanConfig.CHANNEL_MILES);
+        checkEq("CHANNEL_PREFIX is # (FR-13)", "#", HiChanConfig.CHANNEL_PREFIX);
+        checkEq("SAME_LOCATION_TOLERANCE is 0.00001 degrees (FR-11)", 0.00001, HiChanConfig.SAME_LOCATION_TOLERANCE);
+        checkEq("POINT_MODE_FLAG is -p (FR-15)", "-p", HiChanConfig.POINT_MODE_FLAG);
+    } // end of testValues
+
+    // ---------- constants-only class ----------
+    static void testConstantsOnly() {
+        System.out.println("constants-only class");
+
+        check("class is final", Modifier.isFinal(HiChanConfig.class.getModifiers()));
+        Constructor<?>[] ctors = HiChanConfig.class.getDeclaredConstructors();
+        check("only constructor is private", ctors.length == 1 && Modifier.isPrivate(ctors[0].getModifiers()));
+
+        boolean allConstant = true;
+        for (Field f : HiChanConfig.class.getDeclaredFields()) {
+            int m = f.getModifiers();
+            if (!(Modifier.isPublic(m) && Modifier.isStatic(m) && Modifier.isFinal(m)))
+                allConstant = false;
+        }
+        check("every field is public static final (NFR-M2)", allConstant);
+    } // end of testConstantsOnly
+
+    // ---------- run everything ----------
+    public static int runAll() {
+        passed = 0;
+        failed = 0;
+        System.out.println("=== HiChanConfigTester ===");
+        Runnable[] tests = {HiChanConfigTester::testValues, HiChanConfigTester::testConstantsOnly};
+        for (Runnable t : tests) {
+            try {
+                t.run();
+            } catch (Throwable e) {
+                failed++;
+                System.out.println("  FAIL  test crashed: " + e);
+            }
+        }
+        System.out.println("Passed: " + passed + "   Failed: " + failed);
+        return failed;
+    } // end of runAll
+
+    public static void main(String[] args) {
+        if (runAll() > 0)
+            System.exit(1);
+    } // end of main
+} // end of HiChanConfigTester
+
+===== FILE: Team5_HiChan_Project/Testers/PreprocessorTester.java (CHANGED) =====
+package Testers;
+
+import Hi_Chan.*;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/*
+ * Plain-Java tester for Preprocessor (no JUnit needed).
+ * Covers FR-01 to FR-04 and FR-07, the error messages (NFR-U1, NFR-U2) and a full
+ * run on res/I90_WA_ID.json (ST-01 to ST-04, ST-07, AT-01 to AT-03).
+ * main is tested by starting the real program, so its exit status and stderr are checked.
+ * Run from the project folder so res/ can be found.
+ *
+ *   Run: Testers.PreprocessorTester
+ */
+public class PreprocessorTester {
+    static int passed = 0;
+    static int failed = 0;
+
+    // ---------- tiny assertion helpers ----------
+    static void check(String name, boolean condition) {
+        if (condition) {
+            passed++;
+            System.out.println("  PASS  " + name);
+        } else {
+            failed++;
+            System.out.println("  FAIL  " + name);
+        }
+    } // end of check
+
+    static void checkEq(String name, Object expected, Object actual) {
+        boolean ok = (expected == null) ? actual == null : expected.equals(actual);
+        if (!ok) {
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        }
+        check(name, ok);
+    } // end of checkEq
+
+    // Builds one feature in the same shape as the NHPN file
+    static String feature(String coords, String route, String stfips, String beg, String end) {
+        return "{\"type\":\"Feature\",\"geometry\":{\"type\":\"LineString\",\"coordinates\":" + coords + "},"
+                + "\"properties\":{\"SIGN1\":\"" + route + "\",\"STFIPS\":\"" + stfips + "\","
+                + "\"BEGMP\":" + beg + ",\"ENDMP\":" + end + "}}";
+    } // end of feature
+
+    static String collection(String... features) {
+        return "{\"type\":\"FeatureCollection\",\"features\":[" + String.join(",", features) + "]}";
+    } // end of collection
+
+    static final String HEADER = "GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL";
+
+    // A feature whose points sit on latitude 47 at the given distances (miles) east of -117
+    static final double MILE_DEG = 1.0 / GeoHash.haversineMiles(47.0, -117.0, 47.0, -116.0);
+
+    static Preprocessor.RoadFeature lineAt(String stfips, double beg, double end, double... miles) {
+        List<double[]> pts = new ArrayList<>();
+        for (double m : miles)
+            pts.add(new double[]{-117.0 + m * MILE_DEG, 47.0});
+        return new Preprocessor.RoadFeature("I90", stfips, beg, end, pts);
+    } // end of lineAt
+
+    // Starts "java Hi_Chan.Preprocessor args" as its own program and returns
+    // {exit status, stdout, stderr}; JVM notices ("Picked up ...") are dropped
+    static Object[] runCapture(String... args) {
+        try {
+            String javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+            List<String> cmd = new ArrayList<>(List.of(javaBin, "-cp", System.getProperty("java.class.path"), "Hi_Chan.Preprocessor"));
+            cmd.addAll(Arrays.asList(args));
+            Path out = Files.createTempFile("pre_out_", ".txt"), err = Files.createTempFile("pre_err_", ".txt");
+            Process p = new ProcessBuilder(cmd).redirectOutput(out.toFile()).redirectError(err.toFile()).start();
+            if (!p.waitFor(120, java.util.concurrent.TimeUnit.SECONDS))
+                p.destroyForcibly();
+            String o = Files.readString(out), e = Files.readString(err);
+            Files.deleteIfExists(out);
+            Files.deleteIfExists(err);
+            StringBuilder cleanErr = new StringBuilder();
+            for (String line : e.split("\\R"))
+                if (!line.startsWith("Picked up ") && !line.isEmpty())
+                    cleanErr.append(line).append("\n");
+            return new Object[]{p.exitValue(), o, cleanErr.toString()};
+        } catch (Exception ex) {
+            return new Object[]{-1, "", "tester could not start the program: " + ex};
+        }
+    } // end of runCapture
+
+    // Finds res/I90_WA_ID.json from the project folder (or one level up)
+    static Path findRes(String name) {
+        for (String dir : new String[]{"res", "../res", "Team5_HiChan_Project/res"}) {
+            Path p = Paths.get(dir, name);
+            if (Files.exists(p))
+                return p;
+        }
+        return null;
+    } // end of findRes
+
+    // ---------- getValue ----------
+    static void testGetValue() {
+        System.out.println("getValue");
+        String chunk = "{\"SIGN1\":\"I90\",\"STFIPS\":\"53\",\"BEGMP\":1.5,\"ENDMP\":2.5\n}";
+
+        checkEq("reads quoted string value", "I90", Preprocessor.getValue(chunk, "SIGN1"));
+        checkEq("reads quoted number-string", "53", Preprocessor.getValue(chunk, "STFIPS"));
+        checkEq("reads number value", "1.5", Preprocessor.getValue(chunk, "BEGMP"));
+        checkEq("reads last value (no trailing comma)", "2.5", Preprocessor.getValue(chunk, "ENDMP"));
+        checkEq("missing key returns null", null, Preprocessor.getValue(chunk, "NOPE"));
+        checkEq("null literal returns null", null, Preprocessor.getValue("{\"SIGN1\":null}", "SIGN1"));
+        checkEq("empty value returns null", null, Preprocessor.getValue("{\"SIGN1\":\"\"}", "SIGN1"));
+        checkEq("key with no colon returns null", null, Preprocessor.getValue("\"SIGN1\"", "SIGN1"));
+        checkEq("handles \\r line ending", "2.5", Preprocessor.getValue("{\"ENDMP\": 2.5\r\n", "ENDMP"));
+    } // end of testGetValue
+
+    // ---------- parseFeatures (FR-01) ----------
+    static void testParseFeatures() {
+        System.out.println("parseFeatures");
+
+        String json = collection(
+                feature("[[-117.5,47.5],[-117.4,47.6],[-117.3,47.7]]", "I90", "53", "280.12", "282.5"),
+                feature("[[-116.0,47.0],[-115.9,47.1]]", "I90", "16", "0.0", "6.825"));
+        List<Preprocessor.RoadFeature> f = Preprocessor.parseFeatures(json);
+
+        checkEq("two features parsed", 2, f.size());
+        checkEq("route parsed", "I90", f.get(0).route);
+        checkEq("stfips parsed (WA)", "53", f.get(0).stfips);
+        checkEq("stfips parsed (ID)", "16", f.get(1).stfips);
+        checkEq("begMp parsed", 280.12, f.get(0).begMp);
+        checkEq("endMp parsed", 282.5, f.get(0).endMp);
+        checkEq("coordinate count (feature 1)", 3, f.get(0).coordinates.size());
+        checkEq("first value is LONGITUDE", -117.5, f.get(0).coordinates.get(0)[0]);
+        checkEq("second value is LATITUDE", 47.5, f.get(0).coordinates.get(0)[1]);
+        checkEq("coordinate order preserved", -117.3, f.get(0).coordinates.get(2)[0]);
+
+        List<Preprocessor.RoadFeature> z = Preprocessor.parseFeatures(
+                collection(feature("[[-117.5,47.5,600.2],[-117.4,47.6,601.0]]", "I90", "53", "1", "2")));
+        checkEq("3D points still give 2 coords", 2, z.get(0).coordinates.size());
+
+        List<Preprocessor.RoadFeature> sci = Preprocessor.parseFeatures(
+                collection(feature("[[-1.175E2,4.75E1]]", "I90", "53", "1", "2")));
+        checkEq("scientific notation lon", -117.5, sci.get(0).coordinates.get(0)[0]);
+
+        String nullGeom = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"geometry\":null,"
+                + "\"properties\":{\"SIGN1\":\"I90\",\"STFIPS\":\"53\",\"BEGMP\":1.0,\"ENDMP\":2.0}}]}";
+        checkEq("null geometry has 0 coordinates", 0, Preprocessor.parseFeatures(nullGeom).get(0).coordinates.size());
+
+        String missing = "{\"features\":[{\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[-117.5,47.5]]},"
+                + "\"properties\":{\"SIGN1\":\"I90\",\"STFIPS\":\"53\",\"BEGMP\":1.0}}]}";
+        checkEq("feature missing ENDMP is skipped", 0, Preprocessor.parseFeatures(missing).size());
+        checkEq("empty string gives empty list", 0, Preprocessor.parseFeatures("").size());
+
+        boolean threw = false;
+        try {
+            Preprocessor.parseFeatures(collection(feature("[[-117.5,47.5]]", "I90", "53", "abc", "2")));
+        } catch (RuntimeException e) {
+            threw = true;
+        }
+        check("non-numeric BEGMP throws RuntimeException", threw);
+    } // end of testParseFeatures
+
+    // ---------- filterSegments (FR-02) ----------
+    static void testFilterSegments() {
+        System.out.println("filterSegments");
+
+        Preprocessor.RoadFeature wa = lineAt("53", 1, 2, 0, 1);
+        Preprocessor.RoadFeature id = lineAt("16", 1, 2, 0, 1);
+        Preprocessor.RoadFeature us2 = new Preprocessor.RoadFeature("US2", "53", 1, 2, null);
+        Preprocessor.RoadFeature mt = new Preprocessor.RoadFeature("I90", "30", 1, 2, null);
+
+        PrintStream old = System.out;
+        ByteArrayOutputStream report = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(report, true));
+        List<Preprocessor.RoadFeature> kept;
+        try {
+            kept = Preprocessor.filterSegments(Arrays.asList(wa, us2, id, mt));
+        } finally {
+            System.setOut(old);
+        }
+
+        checkEq("keeps I-90 WA and ID only", 2, kept.size());
+        check("WA kept", kept.contains(wa));
+        check("ID kept", kept.contains(id));
+        check("original order kept", kept.get(0) == wa && kept.get(1) == id);
+        check("US-2 record in skip report", report.toString().contains("Skipped: US2 53"));
+        check("other-state I-90 record in skip report", report.toString().contains("Skipped: I90 30"));
+        checkEq("skip report has one line per skipped record", 2, report.toString().trim().split("\\R").length);
+        checkEq("empty list stays empty", 0, Preprocessor.filterSegments(new ArrayList<>()).size());
+    } // end of testFilterSegments
+
+    // ---------- splitAtChannelBoundaries (FR-07) ----------
+    static int[] channels(List<HighwaySegment> rows) {
+        return rows.stream().mapToInt(HighwaySegment::getChannel).toArray();
+    } // end of channels
+
+    static void testSplitter() {
+        System.out.println("splitAtChannelBoundaries");
+
+        // no 10-mile mark inside the segment: channel = next multiple of 10 at or above ENDMP
+        checkEq("BEGMP 0.0 ENDMP 6.825 gets 10", "[10, 10, 10]",
+                Arrays.toString(channels(Preprocessor.splitAtChannelBoundaries(List.of(lineAt("16", 0.0, 6.825, 0, 3, 6.8))))));
+        checkEq("ENDMP 10 gets 10", "[10, 10]",
+                Arrays.toString(channels(Preprocessor.splitAtChannelBoundaries(List.of(lineAt("53", 6, 10, 0, 4))))));
+        checkEq("ENDMP 10.1 gets 20", "[20, 20]",
+                Arrays.toString(channels(Preprocessor.splitAtChannelBoundaries(List.of(lineAt("53", 10, 10.1, 0, 0.1))))));
+        checkEq("ENDMP 29.9 gets 30", "[30, 30]",
+                Arrays.toString(channels(Preprocessor.splitAtChannelBoundaries(List.of(lineAt("53", 25, 29.9, 0, 4.9))))));
+
+        // ST-07: BEGMP 9.0 ENDMP 15.0 splits at the point closest to 1 mile from the first point
+        List<HighwaySegment> split = Preprocessor.splitAtChannelBoundaries(
+                List.of(lineAt("53", 9.0, 15.0, 0, 0.5, 0.9, 1.2, 3.0, 6.0)));
+        checkEq("split at the 0.9-mile point: _10 then _20", "[10, 10, 10, 20, 20, 20]", Arrays.toString(channels(split)));
+
+        // AD-4: pieces sharing BEGMP/ENDMP are measured together, west to east,
+        // even when listed out of order and drawn east-to-west
+        Preprocessor.RoadFeature east = lineAt("53", 9.0, 15.0, 0.8, 1.1, 3.0);
+        Preprocessor.RoadFeature westReversed = lineAt("53", 9.0, 15.0, 0.8, 0.4, 0.0);
+        List<HighwaySegment> joined = Preprocessor.splitAtChannelBoundaries(List.of(east, westReversed));
+        checkEq("pieces measured as one segment", "[10, 10, 10, 10, 10, 20]", Arrays.toString(channels(joined)));
+        check("first row is the westernmost point", joined.get(0).getLon() < joined.get(1).getLon());
+
+        // two marks inside one segment
+        List<HighwaySegment> two = Preprocessor.splitAtChannelBoundaries(
+                List.of(lineAt("53", 5.0, 25.0, 0, 4.8, 6, 14, 15.2, 19)));
+        checkEq("BEGMP 5 ENDMP 25 gives 10, 20 and 30", "[10, 10, 20, 20, 20, 30]", Arrays.toString(channels(two)));
+
+        // row contents
+        HighwaySegment r = split.get(0);
+        checkEq("one row per point", 6, split.size());
+        checkEq("geohash not set yet", null, r.getGeohash());
+        check("LAT is the latitude (not swapped)", Math.abs(r.getLat() - 47.0) < 1e-9);
+        check("LON is the longitude (not swapped)", Math.abs(r.getLon() + 117.0) < 1e-9);
+        checkEq("route kept", "I90", r.getRoute());
+        checkEq("state kept", "53", r.getStfips());
+        checkEq("BEGMP kept", 9.0, r.getBegMp());
+        checkEq("ENDMP kept", 15.0, r.getEndMp());
+        checkEq("feature with no points gives no rows", 0,
+                Preprocessor.splitAtChannelBoundaries(List.of(new Preprocessor.RoadFeature("I90", "53", 1, 2, null))).size());
+    } // end of testSplitter
+
+    // ---------- computeGeohashes + buildSegments (FR-03, FR-04) ----------
+    static void testIndexAndSort() {
+        System.out.println("computeGeohashes and buildSegments");
+
+        List<HighwaySegment> rows = new ArrayList<>(Arrays.asList(
+                new HighwaySegment(null, "I90", "53", 1, 2, 47.6588, -117.4260, 10),
+                new HighwaySegment(null, "I90", "16", 0, 6.825, 47.709889, -116.993985, 10),
+                new HighwaySegment(null, "I90", "53", 3, 4, 47.6588, -117.4260, 10)));
+        Preprocessor.computeGeohashes(rows, 5);
+
+        checkEq("geohash uses LAT then LON", GeoHash.encode(47.6588, -117.4260, 5), rows.get(0).getGeohash());
+        checkEq("spec example point is c2kz3", "c2kz3", rows.get(1).getGeohash());
+        checkEq("precision 5", 5, rows.get(0).getGeohash().length());
+
+        List<HighwaySegment> sorted = Preprocessor.buildSegments(rows);
+        checkEq("same number of rows", 3, sorted.size());
+        boolean ascending = true;
+        for (int i = 1; i < sorted.size(); i++)
+            if (sorted.get(i - 1).getGeohash().compareTo(sorted.get(i).getGeohash()) > 0)
+                ascending = false;
+        check("ascending geohash order", ascending);
+        check("equal geohashes ordered by BEGMP",
+                sorted.get(0).getBegMp() == 1 && sorted.get(1).getBegMp() == 3);
+        check("input list not changed", rows.get(1).getStfips().equals("16"));
+    } // end of testIndexAndSort
+
+    // ---------- writeCsv / readJsonFile ----------
+    static void testFiles() throws IOException {
+        System.out.println("writeCsv and readJsonFile");
+
+        Path dir = Files.createTempDirectory("pre_test_");
+        try {
+            Path csv = dir.resolve("segments.csv");
+            List<HighwaySegment> rows = List.of(
+                    new HighwaySegment("c2kz3", "I90", "16", 0.0, 6.825, 47.709889, -116.993985, 10));
+            Preprocessor.writeCsv(rows, csv.toString());
+            List<String> lines = Files.readAllLines(csv);
+            checkEq("header (FR-03)", HEADER, lines.get(0));
+            checkEq("spec example row written", "c2kz3,I90,16,0.0,6.825,47.709889,-116.993985,10", lines.get(1));
+            checkEq("header + one line per row", 2, lines.size());
+
+            Path json = dir.resolve("crlf.json");
+            Files.write(json, collection(feature("[[-117.5,47.5]]", "I90", "53", "1", "2")).replace(",", ",\r\n").getBytes());
+            checkEq("CRLF JSON parses (NFR-D1)", 1, Preprocessor.parseFeatures(Preprocessor.readJsonFile(json.toString())).size());
+
+            boolean notFound = false;
+            try {
+                Preprocessor.readJsonFile(dir.resolve("nope.json").toString());
+            } catch (IOException e) {
+                notFound = true;
+            }
+            check("missing JSON file throws IOException", notFound);
+
+            boolean badDir = false;
+            try {
+                Preprocessor.writeCsv(rows, dir.resolve("no_such_dir/out.csv").toString());
+            } catch (IOException e) {
+                badDir = true;
+            }
+            check("unwritable output throws IOException", badDir);
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testFiles
+
+    // ---------- run(): usage and error messages (NFR-U1, NFR-U2) ----------
+    static void testRunErrors() throws IOException {
+        System.out.println("run errors");
+
+        Path dir = Files.createTempDirectory("pre_test_");
+        try {
+            String out = dir.resolve("segments.csv").toString();
+
+            Object[] r = runCapture("only_one_arg.json");
+            checkEq("wrong argument count exits 1", 1, r[0]);
+            check("usage message printed", ((String) r[2]).startsWith("Usage:"));
+
+            String missing = dir.resolve("missing.json").toString();
+            r = runCapture(missing, out);
+            checkEq("missing file exits 1", 1, r[0]);
+            checkEq("missing file message", "ERROR:" + missing + ":file not found", ((String) r[2]).trim());
+            check("no stack trace", !((String) r[2]).contains("Exception"));
+            check("no output file written", !Files.exists(Paths.get(out)));
+
+            Path empty = dir.resolve("empty.json");
+            Files.write(empty, new byte[0]);
+            r = runCapture(empty.toString(), out);
+            checkEq("empty file message", "ERROR:" + empty + ":file empty", ((String) r[2]).trim());
+
+            Path bad = dir.resolve("bad.json");
+            Files.write(bad, collection(feature("[[-117.5,47.5]]", "I90", "53", "abc", "2")).getBytes());
+            r = runCapture(bad.toString(), out);
+            checkEq("bad number message", "ERROR:" + bad + ":bad value in JSON", ((String) r[2]).trim());
+
+            checkEq("every error is exactly one line", 1, ((String) r[2]).trim().split("\\R").length);
+            checkEq("bad JSON exits 1", 1, r[0]);
+
+            // a file cut off part way through must not give a partial lookup file
+            String whole = collection(feature("[[-117.5,47.5],[-117.4,47.5]]", "I90", "53", "1", "2"),
+                    feature("[[-117.3,47.5],[-117.2,47.5]]", "I90", "53", "2", "3"));
+            Path cut = dir.resolve("cut.json");
+            Files.write(cut, whole.substring(0, whole.length() / 2 + 40).getBytes());
+            r = runCapture(cut.toString(), out);
+            checkEq("truncated JSON message", "ERROR:" + cut + ":no road features found", ((String) r[2]).trim());
+            check("no output for truncated JSON", !Files.exists(Paths.get(out)));
+            check("whole JSON is complete", Preprocessor.isComplete(whole));
+            check("brackets in quoted text are ignored", Preprocessor.isComplete("{\"a\":\"[}\\\"\"}"));
+            check("cut JSON is not complete", !Preprocessor.isComplete(whole.substring(0, whole.length() - 2)));
+
+            // < and > are only invalid in Windows file names
+            if (File.separatorChar == '\\') {
+                checkEq("invalid input name", "ERROR:bad<1>.json:invalid file name", ((String) runCapture("bad<1>.json", out)[2]).trim());
+                checkEq("invalid output name", "ERROR:bad<2>.csv:invalid file name", ((String) runCapture(cut.toString(), "bad<2>.csv")[2]).trim());
+            }
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testRunErrors
+
+    // ---------- sample_non_i90.json (AT-02, ST-02) ----------
+    static void testNonI90Sample() throws IOException {
+        System.out.println("sample with a non-I-90 record");
+
+        Path dir = Files.createTempDirectory("pre_test_");
+        try {
+            String good = feature("[[-117.45,47.66],[-117.40,47.66]]", "I90", "53", "280.12", "282.5");
+            Path withUs2 = dir.resolve("sample_non_i90.json");
+            Path without = dir.resolve("sample_i90_only.json");
+            Files.write(withUs2, collection(good, feature("[[-120.3,47.4]]", "US2", "53", "100", "101"),
+                    feature("[[-111.0,46.0]]", "I90", "30", "1", "2")).getBytes());
+            Files.write(without, collection(good).getBytes());
+
+            Object[] a = runCapture(withUs2.toString(), dir.resolve("a.csv").toString());
+            Object[] b = runCapture(without.toString(), dir.resolve("b.csv").toString());
+            checkEq("run succeeds", 0, a[0]);
+            check("US-2 record appears in the skip report", ((String) a[1]).contains("Skipped: US2"));
+            check("other-state record appears in the skip report", ((String) a[1]).contains("Skipped: I90 30"));
+            check("lookup file same as a run without those records",
+                    Files.readAllLines(dir.resolve("a.csv")).equals(Files.readAllLines(dir.resolve("b.csv"))));
+            check("summary line printed", ((String) b[1]).contains("Read 1 features, wrote 2 rows"));
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testNonI90Sample
+
+    // ---------- full run on the provided NHPN file (AT-01, AT-03, ST-03, ST-04) ----------
+    static void testRealData() throws IOException {
+        System.out.println("full run on res/I90_WA_ID.json");
+
+        Path json = findRes("I90_WA_ID.json");
+        if (json == null) {
+            System.out.println("  SKIP  res/I90_WA_ID.json not found (run from the project folder)");
+            return;
+        }
+
+        Path dir = Files.createTempDirectory("pre_test_");
+        try {
+            Path csv = dir.resolve("segments.csv");
+            long start = System.nanoTime();
+            Object[] r = runCapture(json.toString(), csv.toString());
+            double seconds = (System.nanoTime() - start) / 1e9;
+
+            checkEq("exit status 0", 0, r[0]);
+            check("console: Read 1275 features, wrote 8041 rows", ((String) r[1]).contains("Read 1275 features, wrote 8041 rows"));
+            check("runs in under 30 s (ADD section 10)", seconds < 30);
+            check("nothing printed to stderr", ((String) r[2]).trim().isEmpty());
+
+            List<String> lines = Files.readAllLines(csv);
+            checkEq("header", HEADER, lines.get(0));
+            checkEq("one row per coordinate point kept (FR-03)", 8041, lines.size() - 1);
+
+            boolean sorted = true, eightFields = true, channelsOk = true, statesOk = true;
+            String prev = "";
+            for (String line : lines.subList(1, lines.size())) {
+                HighwaySegment s = HighwaySegment.fromCsvLine(line);
+                if (s.getGeohash().compareTo(prev) < 0) sorted = false;
+                prev = s.getGeohash();
+                if (line.split(",", -1).length != 8) eightFields = false;
+                if (s.getChannel() % 10 != 0
+                        || s.getChannel() < HiChan.computeChannelNumber(s.getBegMp())
+                        || s.getChannel() > HiChan.computeChannelNumber(s.getEndMp()))
+                    channelsOk = false;
+                if (!s.getStfips().equals("53") && !s.getStfips().equals("16")) statesOk = false;
+                if (!s.getGeohash().equals(GeoHash.encode(s.getLat(), s.getLon(), 5))) sorted = false;
+            }
+            check("ascending geohash order and geohash matches LAT/LON (FR-04)", sorted);
+            check("every row has 8 fields", eightFields);
+            check("every channel is a multiple of 10 within its segment (FR-07)", channelsOk);
+            check("only WA and ID rows", statesOk);
+            check("spec example row present (c2kz3 ... ,10)", lines.stream().anyMatch(
+                    l -> l.startsWith("c2kz3,I90,16,0.0,6.825,47.709889") && l.endsWith(",10")));
+            check("Washington reaches channel 300 at the state line",
+                    lines.stream().anyMatch(l -> l.contains(",I90,53,") && l.endsWith(",300")));
+
+            Path again = dir.resolve("segments2.csv");
+            runCapture(json.toString(), again.toString());
+            check("same input gives identical output (NFR-R2)",
+                    Arrays.equals(Files.readAllBytes(csv), Files.readAllBytes(again)));
+        } finally {
+            deleteTree(dir);
+        }
+    } // end of testRealData
+
+    // ---------- RoadFeature ----------
+    static void testRoadFeature() {
+        System.out.println("RoadFeature");
+
+        Preprocessor.RoadFeature nullCoords = new Preprocessor.RoadFeature("I90", "16", 0.0, 6.825, null);
+        check("null coordinates become empty list", nullCoords.coordinates != null && nullCoords.coordinates.isEmpty());
+        checkEq("toString with null coords", "I90 16 MP 0.0-6.825 (0 points)", nullCoords.toString());
+        checkEq("toString format", "I90 16 MP 0.0-6.825 (2 points)",
+                lineAt("16", 0.0, 6.825, 0, 1).toString());
+    } // end of testRoadFeature
+
+    // deletes a temp folder and everything in it
+    static void deleteTree(Path dir) throws IOException {
+        if (!Files.exists(dir))
+            return;
+        try (var walk = Files.walk(dir)) {
+            walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+        }
+    } // end of deleteTree
+
+    interface Test {
+        void run() throws Exception;
+    } // end of Test
+
+    // ---------- run everything ----------
+    public static int runAll() {
+        passed = 0;
+        failed = 0;
+        System.out.println("=== PreprocessorTester ===");
+        Test[] tests = {
+                PreprocessorTester::testGetValue,
+                PreprocessorTester::testParseFeatures,
+                PreprocessorTester::testFilterSegments,
+                PreprocessorTester::testSplitter,
+                PreprocessorTester::testIndexAndSort,
+                PreprocessorTester::testFiles,
+                PreprocessorTester::testRunErrors,
+                PreprocessorTester::testNonI90Sample,
+                PreprocessorTester::testRealData,
+                PreprocessorTester::testRoadFeature
+        };
+        for (Test t : tests) {
+            try {
+                t.run();
+            } catch (Throwable e) {
+                failed++;
+                System.out.println("  FAIL  test crashed: " + e);
+            }
+        }
+        System.out.println("Passed: " + passed + "   Failed: " + failed);
+        return failed;
+    } // end of runAll
+
+    public static void main(String[] args) {
+        if (runAll() > 0)
+            System.exit(1);
+    } // end of main
+} // end of PreprocessorTester
+
+===== FILE: Team5_HiChan_Project/src/GeoHash.java (UNCHANGED) =====
+package Hi_Chan;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+/*
+ * Converts a latitude/longitude pair into a geohash string.
+ * Both the Hi_Chan.Preprocessor (for each road coordinate) and Hi_Chan.HiChan (for each GPS
+ * point) use this class, so the two programs MUST produce identical hashes
+ * for the same location.
+ *
+ * WHAT A GEOHASH IS:
+ *   The world is cut into a grid. Each geohash names one rectangular cell of that grid,
+ *   and the longer the hash, the smaller the cell. At precision 5 a cell is roughly
+ *   3 miles across. Two points in the same cell get the same hash, so we can use the
+ *   hash as a HashMap key to find "highway points near this GPS reading" quickly
+ *   instead of comparing the reading against every point on I-90.
+ *
+ * Project spec: precision 5 (HiChanConfig.GEOHASH_PRECISION, AD-2).
+ */
+public class GeoHash {
+
+    // The geohash Base32 alphabet. Note it skips the letters a, i, l, and o.
+    // Index 0 = '0', index 31 = 'z'. Each character stands for 5 bits (2^5 = 32).
+    public static final String BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz";
+
+    // Default precision (number of characters) used everywhere in this project.
+    public static final int DEFAULT_PRECISION = HiChanConfig.GEOHASH_PRECISION;
+
+    // Earth radius in miles, used by the Haversine formula
+    private static final double EARTH_RADIUS_MILES = 3958.8;
+
+    /*
+     * Returns a geohash string that is `precision` characters long.
+     *
+     * How it works: repeatedly cut the world in half and record which half the point is in.
+     *   - Start with the whole world: latitude [-90, 90], longitude [-180, 180].
+     *   - Each step halves ONE range and records a bit: 1 if the point is in the upper
+     *     half, 0 if in the lower half.
+     *   - Steps alternate between longitude and latitude (longitude first).
+     *   - Every 5 bits are packed into one Base32 character.
+     * Example: encode(47.709889, -116.993985, 5) returns "c2kz3".
+     */
+    public static String encode(double lat, double lon, int precision) {
+        // start with the whole world as the range for each axis.
+        // Every step below shrinks one of these ranges by half.
+        double minLat = -90, maxLat = 90;
+        double minLon = -180, maxLon = 180;
+
+        // set up the result and the three trackers
+        StringBuilder result = new StringBuilder(); // the geohash being built, one character at a time
+        boolean evenBit = true; // true means the next bit is longitude, false means latitude
+        int bit = 0;            // how many bits are in the current character (0-4)
+        int ch = 0;             // the 5-bit value being built up
+
+        // keep adding bits until we have enough characters
+        while (result.length() < precision) {
+
+            // pick the axis for this bit: longitude on "even" turns, latitude on the others
+            if (evenBit) {
+                // find the middle of the current longitude range
+                double mid = (minLon + maxLon) / 2;
+                // which half is the point in?
+                if (lon >= mid) {
+                    ch = (ch << 1) | 1; // east half: shift the bits left and add a 1
+                    minLon = mid;       // the range is now just the upper (east) half
+                } else {
+                    ch = ch << 1;       // west half: shift the bits left and add a 0
+                    maxLon = mid;       // the range is now just the lower (west) half
+                }
+            } else {
+                // same three steps, but for latitude (north half = 1, south half = 0)
+                double mid = (minLat + maxLat) / 2;
+                if (lat >= mid) {
+                    ch = (ch << 1) | 1;
+                    minLat = mid;
+                } else {
+                    ch = ch << 1;
+                    maxLat = mid;
+                }
+            }
+
+            // switch axis for the next bit and count this bit
+            evenBit = !evenBit;
+            bit++;
+
+            // once we have 5 bits, they form a number 0-31: look up its Base32 character
+            if (bit == 5) {
+                result.append(BASE32.charAt(ch));
+                bit = 0; // start collecting the next character
+                ch = 0;
+            }
+        }
+
+        // hand back the finished geohash
+        return result.toString();
+    } // end of encode
+
+    // Convenience overload that uses DEFAULT_PRECISION (5) so callers don't repeat it
+    public static String encode(double lat, double lon) {
+        // just call the 3-argument version with the project's standard precision
+        return encode(lat, lon, DEFAULT_PRECISION);
+    } // end of encode
+
+    /*
+     * Returns the (up to) 8 geohashes surrounding the given cell; fewer at a pole.
+     * Used only as a fallback when a GPS reading's own cell has no highway point,
+     * which can happen when the reading sits near a cell edge (AD-2).
+     *
+     * How it works:
+     *   1. DECODE: run the encode steps backwards. Each character's 5 bits tell us which
+     *      half to keep for longitude/latitude, which gives back the cell's edges.
+     *   2. From the edges get the cell's height, width and center point.
+     *   3. ENCODE the center shifted by one cell height/width in each of the 8 directions.
+     *      A point one full cell away is guaranteed to land in the neighboring cell.
+     */
+    public static List<String> neighbors(String geohash) {
+        // DECODE. Start with the whole world again, exactly like encode does.
+        double minLat = -90, maxLat = 90;
+        double minLon = -180, maxLon = 180;
+        boolean evenBit = true; // same longitude-first order that encode uses
+
+        // go through each character of the hash
+        for (int i = 0; i < geohash.length(); i++) {
+            // turn the character back into its number 0-31 using its position in BASE32
+            int value = BASE32.indexOf(geohash.charAt(i));
+
+            // read that number's 5 bits from the highest to the lowest
+            for (int b = 4; b >= 0; b--) {
+                int bit = (value >> b) & 1; // pull out bit number b (0 or 1)
+
+                // use the bit to pick the same half that encode picked
+                if (evenBit) {
+                    double mid = (minLon + maxLon) / 2;
+                    if (bit == 1) minLon = mid; else maxLon = mid; // 1 = keep upper half, 0 = keep lower half
+                } else {
+                    double mid = (minLat + maxLat) / 2;
+                    if (bit == 1) minLat = mid; else maxLat = mid;
+                }
+                evenBit = !evenBit; // the next bit belongs to the other axis
+            }
+        }
+        // the four edges now describe the cell this hash names
+
+        // measure the cell and find its center
+        double cellHeight = maxLat - minLat; // how far the cell spans north-south, in degrees
+        double cellWidth = maxLon - minLon;  // how far the cell spans east-west, in degrees
+        double centerLat = (minLat + maxLat) / 2;
+        double centerLon = (minLon + maxLon) / 2;
+
+        // visit the 8 surrounding cells.
+        // A LinkedHashSet keeps the order we found them in and refuses repeats.
+        Set<String> found = new LinkedHashSet<>();
+        for (int dLat = -1; dLat <= 1; dLat++) {         // -1 = south, 0 = same row, 1 = north
+            for (int dLon = -1; dLon <= 1; dLon++) {     // -1 = west, 0 = same column, 1 = east
+                if (dLat == 0 && dLon == 0)
+                    continue; // that's the cell itself, not a neighbor
+
+                // move one whole cell from the center in this direction;
+                // that point is guaranteed to land inside the neighboring cell
+                double lat = centerLat + dLat * cellHeight;
+                double lon = centerLon + dLon * cellWidth;
+
+                if (lat > 90 || lat < -90)
+                    continue; // past a pole: there is no cell there, so skip it
+
+                // longitude wraps around the world: just past 180 is just past -180
+                if (lon > 180) lon -= 360;
+                if (lon < -180) lon += 360;
+
+                // encode the shifted point at the same precision to get the neighbor's hash
+                String hash = encode(lat, lon, geohash.length());
+
+                // near a pole or a wrap, a shift can land back in the original cell: ignore that
+                if (!hash.equals(geohash))
+                    found.add(hash);
+            }
+        }
+
+        // return the neighbors as a List
+        return new ArrayList<>(found);
+    } // end of neighbors
+
+    /*
+     * Haversine distance in miles between two latitude/longitude points.
+     * Used to find the nearest highway point to a GPS reading (FR-06).
+     *
+     * The Earth is (nearly) a sphere, so the straight-line distance on a flat map would be
+     * wrong. The Haversine formula gives the great-circle distance along the surface.
+     */
+    public static double haversineMiles(double lat1, double lon1, double lat2, double lon2) {
+        // how far apart the points are in each direction.
+        // Java's trig functions want radians, not degrees, so convert.
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+
+        // 'a' is the Haversine term: sin^2(dLat/2) + cos(lat1) * cos(lat2) * sin^2(dLon/2).
+        // The cos terms shrink the east-west part, because lines of longitude get closer
+        // together as you move away from the equator.
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+
+        // turn 'a' into an arc length along the Earth's surface:
+        // 2 * radius * asin(sqrt(a)), with the radius in miles so the answer is in miles
+        return 2 * EARTH_RADIUS_MILES * Math.asin(Math.sqrt(a));
+    } // end of haversineMiles
+} //end of Hi_Chan.GeoHash
+
+===== FILE: Team5_HiChan_Project/src/GpsRecord.java (UNCHANGED) =====
+package Hi_Chan;
+
+/*
+ * One line from a GPS Logger file, for example:
+ *
+ *     date time,latitude,longitude,altitude(m),speed(m/s),sat_used
+ *     2026-09-22 23:07:25.000,47.65384674,-117.3701775,565.534,15.03,25
+ *
+ * Hi_Chan.HiChan fills in the extra fields (geohash, matched segment, channelId)
+ * while it processes the log.
+ *
+ * A GpsRecord is also used for BAD lines: if a line can't be parsed, HiChan keeps it in
+ * the list with errorText set, so the output file has the same lines in the same order.
+ */
+public class GpsRecord {
+
+    // Keep the original line exactly so the output file can copy it and
+    // append the Channel ID as the last field (that's what the spec asks for).
+    private String originalLine;
+
+    // Important Data: the six values parsed from the line
+    private String dateTime;
+    private double latitude;
+    private double longitude;
+    private double altitude;
+    private double speed;
+    private int satUsed;
+
+    // INIT: these start out null and are filled in later by HiChan
+    private String geohash;            // precision-5 geohash of this point
+    private HighwaySegment segment;    // nearest highway point, or null if no match
+    private String channelId;          // e.g. "#I90WAEB_290" or "#I90WA??_290", null until built
+    private String errorText;          // why the line was skipped (FR-14), or null
+
+
+    // Constructor: stores the parsed values and the original text line.
+    // geohash, segment, channelId and errorText are left null on purpose;
+    // HiChan sets them later as it works through the log.
+    public GpsRecord(String originalLine, String dateTime, double latitude, double longitude,
+                     double altitude, double speed, int satUsed) {
+        // copy each parameter into the matching field (this.x is the field, x is the parameter)
+        this.originalLine = originalLine; // the raw text, kept for the output file
+        this.dateTime = dateTime;
+        this.latitude = latitude;
+        this.longitude = longitude;
+        this.altitude = altitude;
+        this.speed = speed;
+        this.satUsed = satUsed;
+
+        // geohash, segment, channelId and errorText are not assigned here,
+        // so Java leaves them null until HiChan sets them
+    } // end of Hi_Chan.GpsRecord
+
+    /*
+     * Parses one data line of the GPS log into a GpsRecord.
+     * (The caller, HiChan.readGpsLog, skips the header line, so this only gets data lines.)
+     *
+     * If anything is wrong with the line, it throws IllegalArgumentException with a short
+     * reason that has NO commas. readGpsLog catches it and writes that reason after
+     * SKIPPED-Error: in the output (FR-14). The reason can't contain a comma because that
+     * would add an extra field to the output CSV line.
+     */
+    public static GpsRecord fromCsvLine(String line) {
+        // a null line can't be split, so say so clearly instead of crashing
+        if (line == null)
+            throw new IllegalArgumentException("line is null");
+
+        // drop a trailing "\r" so Windows (CRLF) and Unix (LF) files both work (NFR-D1)
+        if (line.endsWith("\r"))
+            line = line.substring(0, line.length() - 1);
+
+        // split into fields. The -1 keeps empty trailing fields,
+        // so a line ending in a comma is counted as having an extra empty field.
+        String[] parts = line.split(",", -1);
+
+        // a good line has exactly 6 fields: date time, latitude, longitude,
+        // altitude, speed, sat_used. Any other count is a bad line.
+        if (parts.length != 6)
+            throw new IllegalArgumentException("expected 6 fields but found " + parts.length);
+
+        // field 0, the timestamp. It stays as text, but it can't be blank.
+        String dateTime = parts[0].trim();
+        if (dateTime.isEmpty())
+            throw new IllegalArgumentException("date time is empty");
+
+        // fields 1-4 are decimal numbers; parseNumber trims them and
+        // throws a short reason naming the field if one isn't a number
+        double latitude = parseNumber(parts[1], "latitude");
+        double longitude = parseNumber(parts[2], "longitude");
+        double altitude = parseNumber(parts[3], "altitude");
+        double speed = parseNumber(parts[4], "speed");
+
+        // field 5 must be a WHOLE number, so a value like "2.5" is rejected
+        int satUsed;
+        try {
+            satUsed = Integer.parseInt(parts[5].trim());
+        } catch (NumberFormatException e) {
+            // we write our own message because Java's message may contain characters we don't want
+            throw new IllegalArgumentException("sat_used is not a whole number");
+        }
+
+        // the coordinates must be real places on Earth
+        if (latitude < -90 || latitude > 90)
+            throw new IllegalArgumentException("latitude out of range");
+        if (longitude < -180 || longitude > 180)
+            throw new IllegalArgumentException("longitude out of range");
+
+        // everything checked out. Build the record, keeping the line
+        // (without the \r) so the output can copy it exactly.
+        return new GpsRecord(line, dateTime, latitude, longitude, altitude, speed, satUsed);
+    } // end of fromCsvLine
+
+    // Helper for fromCsvLine: parses a number or throws a short reason naming the field.
+    // Double.parseDouble also accepts "NaN" and "Infinity", which are not real
+    // coordinates or readings, so those are rejected too.
+    private static double parseNumber(String text, String fieldName) {
+        // try to read the text as a number (trim first so " 47.5 " works)
+        double value;
+        try {
+            value = Double.parseDouble(text.trim());
+        } catch (NumberFormatException e) {
+            // empty text, letters, etc.: report which field was wrong
+            throw new IllegalArgumentException(fieldName + " is not a number");
+        }
+
+        // "NaN" and "Infinity" parse successfully but aren't real values, so reject them
+        if (Double.isNaN(value) || Double.isInfinite(value))
+            throw new IllegalArgumentException(fieldName + " is not a number");
+
+        // a good, finite number
+        return value;
+    } // end of parseNumber
+
+    /*
+     * Returns true if this point and `other` are practically the same spot, meaning the
+     * truck isn't moving. The spec says to reuse the prior Channel ID in that case (FR-11).
+     *
+     * GPS "jitters" by a tiny amount even when parked, so == on doubles would almost never
+     * match. Instead we allow a difference smaller than SAME_LOCATION_TOLERANCE (0.00001
+     * degrees, about 1 meter) in both latitude and longitude.
+     */
+    public boolean isSameLocation(GpsRecord other) {
+        // a missing record, or a skipped (bad) line on either side, is never "the same spot".
+        // A bad line has no real coordinates to compare.
+        if (other == null || errorText != null || other.errorText != null)
+            return false;
+
+        // compare latitude AND longitude with a tolerance instead of ==.
+        // Both differences must be smaller than the tolerance for the points to match.
+        return Math.abs(latitude - other.latitude) < HiChanConfig.SAME_LOCATION_TOLERANCE
+                && Math.abs(longitude - other.longitude) < HiChanConfig.SAME_LOCATION_TOLERANCE;
+    } // end of isSameLocation
+
+    // the line written to the output file: the original line plus the Channel ID
+    // as the last field (FR-12), or SKIPPED-Error:<reason> for a bad line (FR-14)
+    public String toOutputLine() {
+        // a bad line: keep its text and mark it as skipped, with the reason
+        if (errorText != null)
+            return originalLine + ",SKIPPED-Error:" + errorText;
+        // a good line: original text + one more field; if no Channel ID was set, that field is empty
+        return originalLine + "," + (channelId == null ? "" : channelId);
+    } // end of toOutputLine
+
+    // Getters / Setters
+    public String getOriginalLine() { return originalLine; } // end of getOriginalLine
+
+    public String getDateTime() { return dateTime; } // end of getDateTime
+
+    public double getLatitude() { return latitude; } // end of getLatitude
+
+    public double getLongitude() { return longitude; } // end of getLongitude
+
+    public double getAltitude() { return altitude; } // end of getAltitude
+
+    public double getSpeed() { return speed; } // end of getSpeed
+
+    public int getSatUsed() { return satUsed; } // end of getSatUsed
+
+    public String getGeohash() { return geohash; } // end of getGeohash
+
+    public void setGeohash(String geohash) { this.geohash = geohash; } // end of setGeohash
+
+    public HighwaySegment getSegment() { return segment; } // end of getSegment
+
+    public void setSegment(HighwaySegment segment) { this.segment = segment; } // end of setSegment
+
+    public String getChannelId() { return channelId; } // end of getChannelId
+
+    public void setChannelId(String channelId) { this.channelId = channelId; } // end of setChannelId
+
+    public String getErrorText() { return errorText; } // end of getErrorText
+
+    public void setErrorText(String errorText) { this.errorText = errorText; } // end of setErrorText
+} // end of Hi_Chan.GpsRecord
+
+===== FILE: Team5_HiChan_Project/src/HighwaySegment.java (UNCHANGED) =====
+package Hi_Chan;
+
+/*
+ * One row of the lookup CSV that the Hi_Chan.Preprocessor writes and Hi_Chan.HiChan reads:
+ *
+ *     GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL
+ *     c2kz3,I90,16,0.0,6.825,47.709889,-116.993985,10
+ *
+ * STFIPS is the state code: 53 = Washington, 16 = Idaho.
+ * One row per highway point (FR-03); CHANNEL is the point's 10-mile channel (FR-07).
+ */
+public class HighwaySegment {
+
+    private String geohash;
+    private String route; // always "I90" in this data
+    private String stfips; // "53" = WA, "16" = ID
+    private double begMp; // beginning milepost
+    private double endMp; // ending milepost
+    private double lat; // this point's latitude
+    private double lon; // this point's longitude
+    private int channel; // 10-mile channel number, e.g. 290
+
+    // Constructor
+    public HighwaySegment(String geohash, String route, String stfips, double begMp, double endMp,
+                          double lat, double lon, int channel) {
+        this.geohash = geohash;
+        this.route = route;
+        this.stfips = stfips;
+        this.begMp = begMp;
+        this.endMp = endMp;
+        this.lat = lat;
+        this.lon = lon;
+        this.channel = channel;
+    } // end of Hi_Chan.HighwaySegment
+
+
+    // turns one CSV line from the lookup file back into an object
+    public static HighwaySegment fromCsvLine(String line) {
+
+        // a null line can't be split so say so clearly
+        if(line == null)
+            throw new IllegalArgumentException("line is null");
+
+        String[] parts = line.split(",", -1); // splits the line into its 8 parts (-1 keeps empty trailing parts)
+
+        // anything other than the 8 parts means the line is bad
+        if(parts.length != 8)
+            throw new IllegalArgumentException("expected 8 parts but got " + parts.length);
+
+        // trim each part
+        String geohash = parts[0].trim();
+        String route = parts[1].trim();
+        String stfips = parts[2].trim();
+
+        // two mileposts values
+        double begMp = Double.parseDouble(parts[3].trim());
+        double endMp = Double.parseDouble(parts[4].trim());
+
+        // point position and channel
+        double lat = Double.parseDouble(parts[5].trim());
+        double lon = Double.parseDouble(parts[6].trim());
+        int channel = Integer.parseInt(parts[7].trim());
+
+        return new HighwaySegment(geohash, route, stfips, begMp, endMp, lat, lon, channel);
+    } // end of fromCsvLine
+
+    // the opposite of fromCsvLine
+    // used for output file
+    public String toCsvLine() {
+        return geohash + "," + route + "," + stfips + "," + begMp + "," + endMp + "," + lat + "," + lon + "," + channel;
+    } // end of toCsvLine
+
+    // converts the FIPS to a 2 letter state
+    // (.equals compares the text, == would only compare object references)
+    public String getStateAbbrev() {
+        if(HiChanConfig.STATE_WA.equals(stfips))
+            return "WA";
+        else if(HiChanConfig.STATE_ID.equals(stfips))
+            return "ID";
+        else
+            return "??";
+    } // end of getStateAbbrev
+
+    // Getters
+    public double getMidMp() { return (begMp + endMp) / 2; } // end of getMidMp
+    public String getGeohash() { return geohash; } // end of getGeohash
+    public String getRoute() { return route; } // end of getRoute
+    public String getStfips() { return stfips; } // end of getStfips
+    public double getBegMp() { return begMp; } // end of getBegMp
+    public double getEndMp() { return endMp; } // end of getEndMp
+    public double getLat() { return lat; } // end of getLat
+    public double getLon() { return lon; } // end of getLon
+    public int getChannel() { return channel; } // end of getChannel
+    public void setGeohash(String geohash) { this.geohash = geohash; } // end of setGeohash
+
+    @Override
+    public String toString() {
+        return route + " " + getStateAbbrev() + " MP " + begMp + "-" + endMp + " [" + geohash + "]";
+
+    } // end of toString
+} // end of Hi_Chan.HighwaySegment
+
+===== FILE: Team5_HiChan_Project/Testers/AllTesters.java (UNCHANGED) =====
+package Testers;
+
+/*
+ * Runs every tester and prints one summary.
+ * Run from the project folder so the testers can find res/.
+ *
+ *   Run: Testers.AllTesters
+ */
+public class AllTesters {
+
+    public static void main(String[] args) {
+        String[] names = {"HiChanConfig", "GeoHash", "HighwaySegment", "GpsRecord", "Preprocessor", "HiChan"};
+        int[] failures = {
+                HiChanConfigTester.runAll(),
+                GeoHashTester.runAll(),
+                HighwaySegmentTester.runAll(),
+                GpsRecordTester.runAll(),
+                PreprocessorTester.runAll(),
+                HiChanTester.runAll()
+        };
+
+        System.out.println();
+        System.out.println("=== Summary ===");
+        int total = 0;
+        for (int i = 0; i < names.length; i++) {
+            System.out.println("  " + (failures[i] == 0 ? "PASS" : "FAIL") + "  " + names[i] + "Tester"
+                    + (failures[i] == 0 ? "" : " (" + failures[i] + " failed)"));
+            total += failures[i];
+        }
+        System.out.println(total == 0 ? "All testers passed." : total + " check(s) failed.");
+        if (total > 0)
+            System.exit(1);
+    } // end of main
+} // end of AllTesters
+
+===== FILE: Team5_HiChan_Project/Testers/GeoHashTester.java (UNCHANGED) =====
+package Testers;
+
+import Hi_Chan.GeoHash;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/*
+ * Plain-Java tester for GeoHash (no JUnit needed).
+ * Checks encoding at precision 5 (AD-2), the 8 neighbor cells and Haversine miles.
+ *
+ *   Run: Testers.GeoHashTester
+ */
+public class GeoHashTester {
+
+    static int passed = 0;
+    static int failed = 0;
+
+    // ---------- tiny assertion helpers ----------
+    static void check(String name, boolean condition) {
+        if (condition) {
+            passed++;
+            System.out.println("  PASS  " + name);
+        } else {
+            failed++;
+            System.out.println("  FAIL  " + name);
+        }
+    } // end of check
+
+    static void checkEq(String name, Object expected, Object actual) {
+        boolean ok = (expected == null) ? actual == null : expected.equals(actual);
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkEq
+
+    static void checkNear(String name, double expected, double actual, double tolerance) {
+        boolean ok = Math.abs(expected - actual) <= tolerance;
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkNear
+
+    // Test helper: the cell a geohash names, as {minLat, maxLat, minLon, maxLon}
+    static double[] cell(String hash) {
+        double minLat = -90, maxLat = 90, minLon = -180, maxLon = 180;
+        boolean even = true;
+        for (char c : hash.toCharArray()) {
+            int v = GeoHash.BASE32.indexOf(c);
+            for (int b = 4; b >= 0; b--) {
+                int bit = (v >> b) & 1;
+                if (even) {
+                    double m = (minLon + maxLon) / 2;
+                    if (bit == 1) minLon = m; else maxLon = m;
+                } else {
+                    double m = (minLat + maxLat) / 2;
+                    if (bit == 1) minLat = m; else maxLat = m;
+                }
+                even = !even;
+            }
+        }
+        return new double[]{minLat, maxLat, minLon, maxLon};
+    } // end of cell
+
+    // ---------- encode ----------
+    static void testEncode() {
+        System.out.println("encode");
+
+        checkEq("Spokane at precision 6", "c2krpu", GeoHash.encode(47.6588, -117.4260, 6));
+        checkEq("Spokane at precision 5", "c2krp", GeoHash.encode(47.6588, -117.4260, 5));
+        checkEq("first NHPN point is c2kz3 (spec example row)", "c2kz3", GeoHash.encode(47.709889, -116.993985, 5));
+        checkEq("origin", "s0000", GeoHash.encode(0, 0, 5));
+        checkEq("south-west corner", "00000", GeoHash.encode(-90, -180, 5));
+        checkEq("north-east corner", "zzzzz", GeoHash.encode(90, 180, 5));
+        checkEq("precision 1", "c", GeoHash.encode(47.6588, -117.4260, 1));
+        checkEq("length matches precision 9", 9, GeoHash.encode(47.6588, -117.4260, 9).length());
+        check("longer hash starts with the shorter one",
+                GeoHash.encode(47.6588, -117.4260, 8).startsWith(GeoHash.encode(47.6588, -117.4260, 5)));
+        check("only Base32 characters",
+                GeoHash.encode(47.6588, -117.4260, 12).chars().allMatch(c -> GeoHash.BASE32.indexOf(c) >= 0));
+        check("swapping lat and lon gives a different hash",
+                !GeoHash.encode(47.6588, -117.4260, 5).equals(GeoHash.encode(-117.4260, 47.6588, 5)));
+
+        double[] box = cell(GeoHash.encode(47.709889, -116.993985, 5));
+        check("the cell contains the point", box[0] <= 47.709889 && 47.709889 < box[1]
+                && box[2] <= -116.993985 && -116.993985 < box[3]);
+    } // end of testEncode
+
+    // ---------- default precision ----------
+    static void testDefaultPrecision() {
+        System.out.println("default precision");
+
+        checkEq("DEFAULT_PRECISION is 5", 5, GeoHash.DEFAULT_PRECISION);
+        checkEq("2-argument encode uses precision 5", "c2krp", GeoHash.encode(47.6588, -117.4260));
+        checkEq("2-argument encode matches 3-argument", GeoHash.encode(47.709889, -116.993985, 5),
+                GeoHash.encode(47.709889, -116.993985));
+    } // end of testDefaultPrecision
+
+    // ---------- neighbors ----------
+    static void testNeighbors() {
+        System.out.println("neighbors");
+
+        String center = GeoHash.encode(47.6588, -117.4260, 5);
+        List<String> n = GeoHash.neighbors(center);
+        checkEq("8 neighbors", 8, n.size());
+        checkEq("all different", 8, new HashSet<>(n).size());
+        check("center not included", !n.contains(center));
+        check("same precision", !n.isEmpty() && n.stream().allMatch(h -> h.length() == center.length()));
+
+        // the expected 8 cells, built from the center cell's size
+        double[] c = cell(center);
+        double h = c[1] - c[0], w = c[3] - c[2], lat = (c[0] + c[1]) / 2, lon = (c[2] + c[3]) / 2;
+        Set<String> expected = new HashSet<>();
+        for (int dLat = -1; dLat <= 1; dLat++)
+            for (int dLon = -1; dLon <= 1; dLon++)
+                if (dLat != 0 || dLon != 0)
+                    expected.add(GeoHash.encode(lat + dLat * h, lon + dLon * w, 5));
+        checkEq("exactly the 8 surrounding cells", expected, new HashSet<>(n));
+
+        checkEq("a cell at the north pole has 5 neighbors", 5,
+                new HashSet<>(GeoHash.neighbors(GeoHash.encode(89.99, 0, 5))).size());
+        check("works at precision 6", GeoHash.neighbors(GeoHash.encode(47.6588, -117.4260, 6)).stream()
+                .allMatch(x -> x.length() == 6));
+    } // end of testNeighbors
+
+    // ---------- haversineMiles ----------
+    static void testHaversine() {
+        System.out.println("haversineMiles");
+
+        checkNear("same point is 0", 0.0, GeoHash.haversineMiles(47.6588, -117.4260, 47.6588, -117.4260), 1e-12);
+        checkNear("1 degree of latitude is about 69.09 miles", 69.09,
+                GeoHash.haversineMiles(47.0, -117.0, 48.0, -117.0), 0.05);
+        double ab = GeoHash.haversineMiles(47.6588, -117.4260, 47.7130, -116.9488);
+        double ba = GeoHash.haversineMiles(47.7130, -116.9488, 47.6588, -117.4260);
+        checkNear("symmetric", ab, ba, 1e-12);
+        checkNear("Spokane to Post Falls is about 22.6 miles", 22.6, ab, 0.5);
+        double step = GeoHash.haversineMiles(47.65384674, -117.3701775, 47.65388518, -117.3680228);
+        check("one 10-second GPS step is between 0.05 and 0.25 mile", step > 0.05 && step < 0.25);
+    } // end of testHaversine
+
+    // ---------- run everything ----------
+    public static int runAll() {
+        passed = 0;
+        failed = 0;
+        System.out.println("=== GeoHashTester ===");
+        Runnable[] tests = {
+                GeoHashTester::testEncode,
+                GeoHashTester::testDefaultPrecision,
+                GeoHashTester::testNeighbors,
+                GeoHashTester::testHaversine
+        };
+        for (Runnable t : tests) {
+            try {
+                t.run();
+            } catch (Throwable e) {
+                failed++;
+                System.out.println("  FAIL  test crashed: " + e);
+            }
+        }
+        System.out.println("Passed: " + passed + "   Failed: " + failed);
+        return failed;
+    } // end of runAll
+
+    public static void main(String[] args) {
+        if (runAll() > 0)
+            System.exit(1);
+    } // end of main
+} // end of GeoHashTester
+
+===== FILE: Team5_HiChan_Project/Testers/GpsRecordTester.java (UNCHANGED) =====
+package Testers;
+
+import Hi_Chan.GpsRecord;
+import Hi_Chan.HighwaySegment;
+
+/*
+ * Plain-Java tester for GpsRecord (no JUnit needed).
+ * Checks parsing of GPS Logger lines (FR-05), rejecting bad lines (FR-14),
+ * stopped-truck detection (FR-11) and the output line (FR-12, FR-14).
+ *
+ *   Run: Testers.GpsRecordTester
+ */
+public class GpsRecordTester {
+
+    static int passed = 0;
+    static int failed = 0;
+
+    // ---------- tiny assertion helpers ----------
+    static void check(String name, boolean condition) {
+        if (condition) {
+            passed++;
+            System.out.println("  PASS  " + name);
+        } else {
+            failed++;
+            System.out.println("  FAIL  " + name);
+        }
+    } // end of check
+
+    static void checkEq(String name, Object expected, Object actual) {
+        boolean ok = (expected == null) ? actual == null : expected.equals(actual);
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkEq
+
+    static void checkNear(String name, double expected, double actual) {
+        boolean ok = Math.abs(expected - actual) < 1e-9;
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkNear
+
+    // the rejection reason, or null if fromCsvLine accepted the line
+    static String reason(String line) {
+        try {
+            GpsRecord r = GpsRecord.fromCsvLine(line);
+            return r == null ? "returned null" : null;
+        } catch (IllegalArgumentException e) {
+            return e.getMessage() == null ? "" : e.getMessage();
+        }
+    } // end of reason
+
+    // true if the line is rejected with a short, comma-free reason (FR-14)
+    static boolean rejected(String line) {
+        String why = reason(line);
+        return why != null && !why.equals("returned null") && !why.trim().isEmpty() && !why.contains(",");
+    } // end of rejected
+
+    // first line of the eastbound development log
+    static final String LINE = "2026-09-22 23:07:25.000,47.65384674,-117.3701775,565.534,15.03,25";
+
+    // ---------- constructor ----------
+    static void testConstructor() {
+        System.out.println("constructor");
+
+        GpsRecord r = new GpsRecord(LINE, "2026-09-22 23:07:25.000", 47.65384674, -117.3701775, 565.534, 15.03, 25);
+        checkEq("original line", LINE, r.getOriginalLine());
+        checkEq("date time", "2026-09-22 23:07:25.000", r.getDateTime());
+        checkNear("latitude", 47.65384674, r.getLatitude());
+        checkNear("longitude", -117.3701775, r.getLongitude());
+        checkNear("altitude", 565.534, r.getAltitude());
+        checkNear("speed", 15.03, r.getSpeed());
+        checkEq("sat_used", 25, r.getSatUsed());
+        checkEq("geohash starts null", null, r.getGeohash());
+        checkEq("segment starts null", null, r.getSegment());
+        checkEq("channel ID starts null", null, r.getChannelId());
+        checkEq("error text starts null", null, r.getErrorText());
+    } // end of testConstructor
+
+    // ---------- fromCsvLine (FR-05) ----------
+    static void testFromCsvLine() {
+        System.out.println("fromCsvLine");
+
+        GpsRecord r = GpsRecord.fromCsvLine(LINE);
+        check("parses a log line", r != null);
+        if (r == null)
+            return;
+        checkEq("date time", "2026-09-22 23:07:25.000", r.getDateTime());
+        checkNear("latitude", 47.65384674, r.getLatitude());
+        checkNear("longitude", -117.3701775, r.getLongitude());
+        checkNear("altitude", 565.534, r.getAltitude());
+        checkNear("speed", 15.03, r.getSpeed());
+        checkEq("sat_used", 25, r.getSatUsed());
+        checkEq("original line kept exactly", LINE, r.getOriginalLine());
+        checkEq("no error text", null, r.getErrorText());
+
+        GpsRecord crlf = GpsRecord.fromCsvLine(LINE + "\r");
+        checkEq("CRLF: \\r dropped from the original line (NFR-D1)", LINE, crlf.getOriginalLine());
+        checkEq("CRLF: sat_used still parses", 25, crlf.getSatUsed());
+
+        GpsRecord spaced = GpsRecord.fromCsvLine("2026-09-22 23:07:25.000, 47.5 , -117.5 ,565,15,25");
+        checkNear("spaces around numbers tolerated", 47.5, spaced.getLatitude());
+
+        GpsRecord wb = GpsRecord.fromCsvLine("2026-09-22 20:17:15.000,47.71314203,-116.9488803,646.743,13.05,22");
+        checkNear("westbound first line latitude", 47.71314203, wb.getLatitude());
+        checkEq("westbound first line sat_used", 22, wb.getSatUsed());
+    } // end of testFromCsvLine
+
+    // ---------- bad lines (FR-14) ----------
+    static void testRejects() {
+        System.out.println("bad lines rejected with a short reason");
+
+        check("missing field", rejected("2026-09-22 23:07:25.000,47.65384674,-117.3701775,565.534,15.03"));
+        check("extra field", rejected(LINE + ",extra"));
+        check("empty line", rejected(""));
+        check("null line", rejected(null));
+        check("latitude not a number", rejected("2026-09-22 23:07:25.000,abc,-117.3701775,565.534,15.03,25"));
+        check("longitude missing", rejected("2026-09-22 23:07:25.000,47.6,,565.534,15.03,25"));
+        check("altitude not a number", rejected("2026-09-22 23:07:25.000,47.6,-117.3,x,15.03,25"));
+        check("speed not a number", rejected("2026-09-22 23:07:25.000,47.6,-117.3,565,fast,25"));
+        check("sat_used not a whole number", rejected("2026-09-22 23:07:25.000,47.6,-117.3,565,15,2.5"));
+        check("latitude over 90", rejected("2026-09-22 23:07:25.000,91,-117.3,565,15,25"));
+        check("longitude under -180", rejected("2026-09-22 23:07:25.000,47.6,-181,565,15,25"));
+        check("empty date time", rejected(",47.6,-117.3,565,15,25"));
+        check("header line", rejected("date time,latitude,longitude,altitude(m),speed(m/s),sat_used"));
+        checkEq("missing-field reason names the count", "expected 6 fields but found 5",
+                reason("2026-09-22 23:07:25.000,47.65384674,-117.3701775,565.534,15.03"));
+    } // end of testRejects
+
+    // ---------- isSameLocation (FR-11) ----------
+    static void testIsSameLocation() {
+        System.out.println("isSameLocation");
+
+        GpsRecord a = GpsRecord.fromCsvLine(LINE);
+        GpsRecord same = GpsRecord.fromCsvLine("2026-09-22 23:07:35.000,47.65384674,-117.3701775,565.534,0,25");
+        GpsRecord jitter = GpsRecord.fromCsvLine("2026-09-22 23:07:35.000,47.65384900,-117.3701760,565.534,0,25");
+        GpsRecord moved = GpsRecord.fromCsvLine("2026-09-22 23:07:35.000,47.65388518,-117.3680228,567.175,16.51,25");
+        GpsRecord bad = new GpsRecord("bad", null, 47.65384674, -117.3701775, 0, 0, 0);
+        bad.setErrorText("expected 6 fields but found 1");
+
+        check("identical coordinates", a.isSameLocation(same));
+        check("within 0.00001 degrees (GPS jitter)", a.isSameLocation(jitter));
+        check("a moving truck is not the same spot", !a.isSameLocation(moved));
+        check("null other is false", !a.isSameLocation(null));
+        check("a skipped line is never the same spot", !a.isSameLocation(bad));
+        check("symmetric", same.isSameLocation(a) && a.isSameLocation(same));
+    } // end of testIsSameLocation
+
+    // ---------- toOutputLine (FR-12, FR-14) ----------
+    static void testToOutputLine() {
+        System.out.println("toOutputLine");
+
+        GpsRecord r = new GpsRecord(LINE, "2026-09-22 23:07:25.000", 47.65384674, -117.3701775, 565.534, 15.03, 25);
+        r.setChannelId("#I90WAEB_290");
+        checkEq("original line + Channel ID", LINE + ",#I90WAEB_290", r.toOutputLine());
+        checkEq("exactly one field added", 7, r.toOutputLine().split(",", -1).length);
+
+        r.setChannelId("#I90WA??_290");
+        checkEq("?? written as is until back-filled", LINE + ",#I90WA??_290", r.toOutputLine());
+
+        GpsRecord none = new GpsRecord(LINE, "2026-09-22 23:07:25.000", 47.65384674, -117.3701775, 565.534, 15.03, 25);
+        checkEq("no ID yet gives an empty last field", LINE + ",", none.toOutputLine());
+
+        GpsRecord bad = new GpsRecord("bad,line", null, 0, 0, 0, 0, 0);
+        bad.setErrorText("expected 6 fields but found 2");
+        checkEq("skipped line keeps its text and ends with SKIPPED-Error",
+                "bad,line,SKIPPED-Error:expected 6 fields but found 2", bad.toOutputLine());
+    } // end of testToOutputLine
+
+    // ---------- setters ----------
+    static void testSetters() {
+        System.out.println("getters and setters");
+
+        GpsRecord r = new GpsRecord(LINE, "2026-09-22 23:07:25.000", 47.65384674, -117.3701775, 565.534, 15.03, 25);
+        HighwaySegment seg = new HighwaySegment("c2kq9", "I90", "53", 280.0, 282.0, 47.65, -117.37, 290);
+        r.setGeohash("c2kq9");
+        r.setSegment(seg);
+        r.setChannelId("#I90WAEB_290");
+        r.setErrorText("no I-90 point near reading");
+        checkEq("geohash", "c2kq9", r.getGeohash());
+        check("segment", r.getSegment() == seg);
+        checkEq("channel ID read back (no duplicate field)", "#I90WAEB_290", r.getChannelId());
+        checkEq("error text", "no I-90 point near reading", r.getErrorText());
+    } // end of testSetters
+
+    // ---------- run everything ----------
+    public static int runAll() {
+        passed = 0;
+        failed = 0;
+        System.out.println("=== GpsRecordTester ===");
+        Runnable[] tests = {
+                GpsRecordTester::testConstructor,
+                GpsRecordTester::testFromCsvLine,
+                GpsRecordTester::testRejects,
+                GpsRecordTester::testIsSameLocation,
+                GpsRecordTester::testToOutputLine,
+                GpsRecordTester::testSetters
+        };
+        for (Runnable t : tests) {
+            try {
+                t.run();
+            } catch (Throwable e) {
+                failed++;
+                System.out.println("  FAIL  test crashed: " + e);
+            }
+        }
+        System.out.println("Passed: " + passed + "   Failed: " + failed);
+        return failed;
+    } // end of runAll
+
+    public static void main(String[] args) {
+        if (runAll() > 0)
+            System.exit(1);
+    } // end of main
+} // end of GpsRecordTester
+
+===== FILE: Team5_HiChan_Project/Testers/HighwaySegmentTester.java (UNCHANGED) =====
+package Testers;
+
+import Hi_Chan.HighwaySegment;
+
+/*
+ * Plain-Java tester for HighwaySegment (no JUnit needed).
+ * One lookup-file row: GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL (FR-03).
+ *
+ *   Run: Testers.HighwaySegmentTester
+ */
+public class HighwaySegmentTester {
+
+    static int passed = 0;
+    static int failed = 0;
+
+    // ---------- tiny assertion helpers ----------
+    static void check(String name, boolean condition) {
+        if (condition) {
+            passed++;
+            System.out.println("  PASS  " + name);
+        } else {
+            failed++;
+            System.out.println("  FAIL  " + name);
+        }
+    } // end of check
+
+    static void checkEq(String name, Object expected, Object actual) {
+        boolean ok = (expected == null) ? actual == null : expected.equals(actual);
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkEq
+
+    static void checkNear(String name, double expected, double actual) {
+        boolean ok = Math.abs(expected - actual) < 1e-9;
+        if (!ok)
+            System.out.println("        expected: " + expected + "  actual: " + actual);
+        check(name, ok);
+    } // end of checkNear
+
+    // true if fromCsvLine throws IllegalArgumentException (NumberFormatException counts, it extends it)
+    static boolean rejects(String line) {
+        try {
+            HighwaySegment.fromCsvLine(line);
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    } // end of rejects
+
+    // the spec's example row (Requirements Specification v2.1, section 11)
+    static final String SPEC_ROW = "c2kz3,I90,16,0.0,6.825,47.709889,-116.993985,10";
+
+    static HighwaySegment wa() {
+        return new HighwaySegment("c2kx9", "I90", "53", 280.12, 282.5, 47.66, -117.40, 290);
+    } // end of wa
+
+    // ---------- constructor + getters ----------
+    static void testConstructorAndGetters() {
+        System.out.println("constructor and getters");
+        HighwaySegment s = wa();
+
+        checkEq("getGeohash", "c2kx9", s.getGeohash());
+        checkEq("getRoute", "I90", s.getRoute());
+        checkEq("getStfips", "53", s.getStfips());
+        checkNear("getBegMp", 280.12, s.getBegMp());
+        checkNear("getEndMp", 282.5, s.getEndMp());
+        checkNear("getLat", 47.66, s.getLat());
+        checkNear("getLon", -117.40, s.getLon());
+        checkEq("getChannel", 290, s.getChannel());
+
+        s.setGeohash("c2kx8");
+        checkEq("setGeohash", "c2kx8", s.getGeohash());
+
+        HighwaySegment noHash = new HighwaySegment(null, "I90", "16", 0.0, 6.825, 47.7, -117.0, 10);
+        checkEq("geohash may be null before indexing", null, noHash.getGeohash());
+    } // end of testConstructorAndGetters
+
+    // ---------- getMidMp ----------
+    static void testGetMidMp() {
+        System.out.println("getMidMp");
+
+        checkNear("midpoint of 280.12 and 282.5", 281.31, wa().getMidMp());
+        checkNear("midpoint of 0 and 6.825", 3.4125,
+                new HighwaySegment("a", "I90", "16", 0.0, 6.825, 0, 0, 10).getMidMp());
+        checkNear("midpoint when beg == end", 5.0,
+                new HighwaySegment("a", "I90", "53", 5.0, 5.0, 0, 0, 10).getMidMp());
+    } // end of testGetMidMp
+
+    // ---------- getStateAbbrev ----------
+    static void testGetStateAbbrev() {
+        System.out.println("getStateAbbrev");
+
+        checkEq("53 is WA", "WA", new HighwaySegment("a", "I90", "53", 0, 1, 0, 0, 10).getStateAbbrev());
+        checkEq("16 is ID", "ID", new HighwaySegment("a", "I90", "16", 0, 1, 0, 0, 10).getStateAbbrev());
+        checkEq("unknown code gives ??", "??", new HighwaySegment("a", "I90", "99", 0, 1, 0, 0, 10).getStateAbbrev());
+        checkEq("empty code gives ??", "??", new HighwaySegment("a", "I90", "", 0, 1, 0, 0, 10).getStateAbbrev());
+        checkEq("null code gives ?? (no crash)", "??", new HighwaySegment("a", "I90", null, 0, 1, 0, 0, 10).getStateAbbrev());
+    } // end of testGetStateAbbrev
+
+    // ---------- toCsvLine ----------
+    static void testToCsvLine() {
+        System.out.println("toCsvLine");
+
+        checkEq("spec example row", SPEC_ROW,
+                new HighwaySegment("c2kz3", "I90", "16", 0.0, 6.825, 47.709889, -116.993985, 10).toCsvLine());
+        checkEq("WA row", "c2kx9,I90,53,280.12,282.5,47.66,-117.4,290", wa().toCsvLine());
+        checkEq("has exactly 8 fields", 8, wa().toCsvLine().split(",", -1).length);
+    } // end of testToCsvLine
+
+    // ---------- fromCsvLine ----------
+    static void testFromCsvLine() {
+        System.out.println("fromCsvLine");
+
+        HighwaySegment s = HighwaySegment.fromCsvLine(SPEC_ROW);
+        checkEq("geohash parsed", "c2kz3", s.getGeohash());
+        checkEq("route parsed", "I90", s.getRoute());
+        checkEq("stfips parsed", "16", s.getStfips());
+        checkNear("begMp parsed", 0.0, s.getBegMp());
+        checkNear("endMp parsed", 6.825, s.getEndMp());
+        checkNear("lat parsed", 47.709889, s.getLat());
+        checkNear("lon parsed", -116.993985, s.getLon());
+        checkEq("channel parsed", 10, s.getChannel());
+
+        HighwaySegment spaced = HighwaySegment.fromCsvLine("  c2kz3 , I90 , 16 , 0.0 , 6.825 , 47.709889 , -116.993985 , 10  ");
+        checkEq("spaces trimmed (geohash)", "c2kz3", spaced.getGeohash());
+        checkEq("spaces trimmed (channel)", 10, spaced.getChannel());
+
+        HighwaySegment crlf = HighwaySegment.fromCsvLine(SPEC_ROW + "\r");
+        checkEq("CRLF line end handled (NFR-D1)", 10, crlf.getChannel());
+
+        // bad input
+        check("null line rejected", rejects(null));
+        check("empty line rejected", rejects(""));
+        check("old 5-column row rejected", rejects("c2kx9p,I90,53,280.12,282.5"));
+        check("too few parts rejected", rejects("c2kz3,I90,16,0.0,6.825,47.709889,-116.993985"));
+        check("too many parts rejected", rejects(SPEC_ROW + ",extra"));
+        check("trailing comma rejected", rejects(SPEC_ROW + ","));
+        check("non-numeric begMp rejected", rejects("c2kz3,I90,16,abc,6.825,47.709889,-116.993985,10"));
+        check("non-numeric lat rejected", rejects("c2kz3,I90,16,0.0,6.825,north,-116.993985,10"));
+        check("decimal channel rejected", rejects("c2kz3,I90,16,0.0,6.825,47.709889,-116.993985,10.5"));
+        check("header line rejected", rejects("GEOHASH,ROUTE,STFIPS,BEGMP,ENDMP,LAT,LON,CHANNEL"));
+
+        try {
+            HighwaySegment.fromCsvLine(null);
+        } catch (IllegalArgumentException e) {
+            checkEq("null line message", "line is null", e.getMessage());
+        }
+    } // end of testFromCsvLine
+
+    // ---------- round trip ----------
+    static void testRoundTrip() {
+        System.out.println("round trip");
+
+        HighwaySegment original = wa();
+        HighwaySegment copy = HighwaySegment.fromCsvLine(original.toCsvLine());
+
+        checkEq("geohash survives", original.getGeohash(), copy.getGeohash());
+        checkEq("stfips survives", original.getStfips(), copy.getStfips());
+        checkEq("begMp survives exactly", original.getBegMp(), copy.getBegMp());
+        checkEq("lat survives exactly", original.getLat(), copy.getLat());
+        checkEq("lon survives exactly", original.getLon(), copy.getLon());
+        checkEq("channel survives", original.getChannel(), copy.getChannel());
+        checkEq("csv line identical after round trip", original.toCsvLine(), copy.toCsvLine());
+        checkEq("spec row survives round trip", SPEC_ROW, HighwaySegment.fromCsvLine(SPEC_ROW).toCsvLine());
+    } // end of testRoundTrip
+
+    // ---------- toString ----------
+    static void testToString() {
+        System.out.println("toString");
+
+        checkEq("WA row", "I90 WA MP 280.12-282.5 [c2kx9]", wa().toString());
+        checkEq("ID row", "I90 ID MP 0.0-6.825 [c2kz3]", HighwaySegment.fromCsvLine(SPEC_ROW).toString());
+    } // end of testToString
+
+    // ---------- run everything ----------
+    public static int runAll() {
+        passed = 0;
+        failed = 0;
+        System.out.println("=== HighwaySegmentTester ===");
+        Runnable[] tests = {
+                HighwaySegmentTester::testConstructorAndGetters,
+                HighwaySegmentTester::testGetMidMp,
+                HighwaySegmentTester::testGetStateAbbrev,
+                HighwaySegmentTester::testToCsvLine,
+                HighwaySegmentTester::testFromCsvLine,
+                HighwaySegmentTester::testRoundTrip,
+                HighwaySegmentTester::testToString
+        };
+        for (Runnable t : tests) {
+            try {
+                t.run();
+            } catch (Throwable e) {
+                failed++;
+                System.out.println("  FAIL  test crashed: " + e);
+            }
+        }
+        System.out.println("Passed: " + passed + "   Failed: " + failed);
+        return failed;
+    } // end of runAll
+
+    public static void main(String[] args) {
+        if (runAll() > 0)
+            System.exit(1);
+    } // end of main
+} // end of HighwaySegmentTester
+
